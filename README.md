@@ -1,13 +1,13 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`. Version: **1.2**.
+Display name: **Files**. Command: `files`. Version: **1.3**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.2_all.deb
-sudo apt install ./files_1.2_all.deb
+sh build.sh          # produces files_1.3_all.deb
+sudo apt install ./files_1.3_all.deb
 ```
 
 The package declares `Conflicts: files-app`, so apt automatically removes the
@@ -24,7 +24,7 @@ Launch **Files** from the applications menu, or run `files` in a terminal.
 - **Devices**: USB sticks, SD cards, optical drives and other removable volumes appear and vanish live via `Gio.VolumeMonitor`; unmount/eject buttons and right-click menu.
 - **Views**: icon grid and detail list (Name, Size, Type, Modified, Permissions), sortable columns with preserved sort order, breadcrumb path bar, `Ctrl+L` location entry with completion, `Ctrl+F` recursive search, `Ctrl+H` hidden files.
 - **Operations**: open with default app / Open With, New Folder (`Ctrl+N`), New Empty File, Rename (`F2`), Cut/Copy/Paste (`Ctrl+X/C/V`) with `text/uri-list` clipboard interoperability, drag and drop, Move to Bin (`Delete`), permanent delete (`Shift+Delete`, symlink-safe), Restore from Bin, Properties with editable POSIX permissions, Open in Terminal.
-- **Icons**: system MIME icons and grid-view image thumbnails; the app itself ships a document/file icon in `hicolor` (SVG + PNG sizes).
+- **Icons**: system MIME icons and grid-view image thumbnails; the app itself ships a folder-based icon (folder in front of a background folder) in `hicolor` (SVG + 32/48/64/128/256 PNG sizes).
 
 ## Dependencies (Debian 13 / trixie)
 
@@ -37,6 +37,14 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.3
+
+- Documentation audit against Debian Policy, GTK 3/GIO/GVfs, freedesktop Desktop Entry / Menu / Icon Theme / Trash / XDND specs: [DOCS_AUDIT_REPORT.md](../DOCS_AUDIT_REPORT.md).
+- Fixed **Restore from Bin**: `trash::orig-path` is a GIO `BYTE_STRING` attribute; now read via `get_attribute_byte_string()` (previously `get_attribute_string()` always returned `None`), recreate missing parent folders, and reject unsafe/relative restore paths.
+- Packaging: added `Replaces: files-app` beside `Conflicts: files-app` (Debian Policy §7.4), fixed `postrm` to cover `remove|purge|disappear` and prefer Debian's `update-icon-caches`, removed source-only `Rules-Requires-Root` from binary control, dropped unused `X-GNOME-UsesNotifications` desktop key, and added a 256×256 icon.
+- Interop: generic `text/uri-list` / bookmark URI scheme parsing (GVfs `smb://`, `mtp://`, etc. and `#` comments), `Gtk.SelectionData.set_uris()` for drag sources, explicit `__gpointer__` C pointer resolution for the clipboard, and capability-gated/memory-clean context menus.
+- Changed the application icon to a **folder icon** (background folder kept, foreground document replaced by a second folder).
 
 ## Changes in 1.2
 
