@@ -1,13 +1,13 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`. Version: **1.3**.
+Display name: **Files**. Command: `files`. Version: **1.4**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.3_all.deb
-sudo apt install ./files_1.3_all.deb
+sh build.sh          # produces files_1.4_all.deb
+sudo apt install ./files_1.4_all.deb
 ```
 
 The package declares `Conflicts: files-app`, so apt automatically removes the
@@ -37,6 +37,13 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.4
+
+- Fixed right-click menu actions: GTK emits `deactivate` before `GtkMenuItem::activate`, so deferred menu destruction until after the action completes ([RUNTIME_AUDIT_REPORT.md](../RUNTIME_AUDIT_REPORT.md)).
+- Enabled drag/rubber-band selection in both icon and detail views (`GTK_SELECTION_MULTIPLE`, `set_rubber_banding(True)`), and switched drag sources to `enable_model_drag_source()` so GTK's generic button-1 drag gesture cannot steal blank-area rubber-band drags; also fixes `Ctrl+A` in grid view while preserving file DnD.
+- Fixed permanent delete of folders in the Bin and Empty Bin: GVfs allows only a direct top-level `delete()` on `trash:///` items, no recursion into trashed folders.
+- Follows the desktop light/dark theme via the freedesktop Settings portal (`org.freedesktop.appearance color-scheme`) with live `SettingChanged` updates and GSettings fallback.
 
 ## Changes in 1.3
 

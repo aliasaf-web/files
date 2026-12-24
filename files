@@ -22,7 +22,7 @@ from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf, Pango  # noqa: E402
 
 APP_ID = "io.github.aliasaf_web.files"
 APP_NAME = "Files"
-VERSION = "1.3"
+VERSION = "1.4"
 URI_TRASH = "trash:///"
 URI_COMPUTER = "computer:///"
 
@@ -459,6 +459,7 @@ class FilesWindow(Gtk.ApplicationWindow):
 
         # Icon (grid) view
         self.iconview = Gtk.IconView.new_with_model(self.store)
+        self.iconview.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
         self.iconview.clear()
         icon_cell = Gtk.CellRendererPixbuf()
         icon_cell.set_property("stock-size", Gtk.IconSize.DND)
@@ -485,6 +486,8 @@ class FilesWindow(Gtk.ApplicationWindow):
 
         # Detail (list) view
         self.treeview = Gtk.TreeView.new_with_model(self.store)
+        self.treeview.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
+        self.treeview.set_rubber_banding(True)
         self.treeview.set_headers_visible(True)
         self.treeview.set_grid_lines(Gtk.TreeViewGridLines.NONE)
         name_col = Gtk.TreeViewColumn("Name")
@@ -794,7 +797,9 @@ class FilesWindow(Gtk.ApplicationWindow):
         def dismiss(m):
             if self._side_menu is m:
                 self._side_menu = None
-            m.destroy()
+            # GTK emits deactivate before GtkMenuItem::activate; destroy only
+            # after the current event so the selected action still runs.
+            GLib.idle_add(m.destroy)
         menu.connect("deactivate", dismiss)
         menu.attach_to_widget(widget, None)
         menu.show_all()
@@ -1340,7 +1345,9 @@ class FilesWindow(Gtk.ApplicationWindow):
         def dismiss(m):
             if self._popup_menu is m:
                 self._popup_menu = None
-            m.destroy()
+            # GTK emits deactivate before GtkMenuItem::activate; destroy only
+            # after the current event so the selected action still runs.
+            GLib.idle_add(m.destroy)
         menu.connect("deactivate", dismiss)
         menu.attach_to_widget(self, None)
         menu.show_all()
@@ -1548,8 +1555,15 @@ class FilesWindow(Gtk.ApplicationWindow):
     def setup_dnd(self):
         targets = [Gtk.TargetEntry.new("text/uri-list", 0, 0)]
         actions = Gdk.DragAction.COPY | Gdk.DragAction.MOVE | Gdk.DragAction.ASK
+        # Use model drag sources (start_button_mask=0 internally) so GTK's
+        # generic widget drag gesture does not steal blank-area drags used for
+        # rubber-band selection. Item drags still start through the view's
+        # built-in drag source and emit drag-data-get for our URI list.
+        self.iconview.enable_model_drag_source(
+            Gdk.ModifierType.BUTTON1_MASK, targets, actions)
+        self.treeview.enable_model_drag_source(
+            Gdk.ModifierType.BUTTON1_MASK, targets, actions)
         for widget in (self.iconview, self.treeview):
-            widget.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, targets, actions)
             widget.drag_dest_set(Gtk.DestDefaults.ALL, targets, actions)
             widget.connect("drag-data-get", self.on_drag_data_get)
             widget.connect("drag-data-received", self.on_drag_data_received)
@@ -1726,7 +1740,7 @@ class FilesWindow(Gtk.ApplicationWindow):
             for f in files:
                 try:
                     if permanent or in_trash:
-                        delete_recursive(f)
+                        delete_permanent(f)
                     else:
                         f.trash(None)
                 except GLib.Error as exc:
@@ -1798,9 +1812,9 @@ class FilesWindow(Gtk.ApplicationWindow):
             errors = []
             for f in items:
                 try:
-                    delete_recursive(f)
-                except GLib.Error as exc:
-                    errors.append(exc.message)
+                    delete_permanent(f)
+                except (GLib.Error, RuntimeError) as exc:
+                    errors.append(str(exc))
             return errors
         self.run_bg(op)
 
@@ -1941,12 +1955,27 @@ class FilesWindow(Gtk.ApplicationWindow):
         return False
 
 
-def delete_recursive(gfile):
-    """Delete a file or directory tree with GIO (works with trash:/// too).
+def delete_permanent(gfile):
+    """Permanently delete a GFile; trash:/// items must be deleted top-level only.
 
-    NOFOLLOW_SYMLINKS prevents following symlinks into cycles or outside
-    the tree being deleted.
+    GVfs forbids modifying or enumerating-delete children inside a trashed
+    folder ("Items in the wastebasket may not be modified"), so a direct child
+    of trash:/// is removed with a single g_file_delete() call.
     """
+    if gfile.get_uri().startswith(URI_TRASH):
+        parent = gfile.get_parent()
+        if parent is None or parent.get_uri() != URI_TRASH:
+            raise RuntimeError("Refusing to delete a nested item inside Bin")
+        gfile.delete(None)
+        return
+    delete_recursive(gfile)
+
+
+def delete_recursive(gfile):
+    """Delete a file or directory tree with GIO, never following symlinks."""
+    if gfile.get_uri().startswith(URI_TRASH):
+        delete_permanent(gfile)
+        return
     info = gfile.query_info("standard::type", Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
     if info.get_file_type() == Gio.FileType.DIRECTORY:
         enumerator = gfile.enumerate_children("standard::name", Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
@@ -1994,6 +2023,100 @@ def folder_size(gfile, cap_bytes=512 * 1024 * 1024):
     return total, truncated
 
 
+PORTAL_BUS = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+PORTAL_IFACE = "org.freedesktop.portal.Settings"
+PORTAL_NAMESPACE = "org.freedesktop.appearance"
+PORTAL_KEY = "color-scheme"
+
+
+def unwrap_variant(value):
+    while isinstance(value, GLib.Variant):
+        value = value.unpack()
+    return value
+
+
+class SystemTheme:
+    """Follow the desktop light/dark preference (GTK 3 does not do this itself)."""
+
+    def __init__(self):
+        self.gtk_settings = Gtk.Settings.get_default()
+        self.portal_dark = None
+        self.dbus = None
+        self.gsettings = None
+
+    def apply(self, dark):
+        if dark is not None and self.gtk_settings is not None:
+            self.gtk_settings.set_property("gtk-application-prefer-dark-theme", bool(dark))
+
+    def from_gsettings(self):
+        if self.gsettings is None:
+            source = Gio.SettingsSchemaSource.get_default()
+            if source is None or source.lookup("org.gnome.desktop.interface", True) is None:
+                return None
+            try:
+                self.gsettings = Gio.Settings.new("org.gnome.desktop.interface")
+            except GLib.Error:
+                return None
+            self.gsettings.connect("changed::color-scheme", lambda s, k: self.update_from_gsettings())
+            self.gsettings.connect("changed::gtk-theme", lambda s, k: self.update_from_gsettings())
+        keys = self.gsettings.list_keys()
+        if "color-scheme" in keys:
+            scheme = self.gsettings.get_string("color-scheme")
+            if scheme == "prefer-dark":
+                return True
+            if scheme == "prefer-light":
+                return False
+        if "gtk-theme" in keys:
+            theme = self.gsettings.get_string("gtk-theme").lower()
+            if theme.endswith("-dark") or ":dark" in theme:
+                return True
+        return None
+
+    def update_from_gsettings(self):
+        if self.portal_dark is None:
+            self.apply(self.from_gsettings())
+
+    def on_portal_value(self, value):
+        value = unwrap_variant(value)
+        self.portal_dark = True if value == 1 else (False if value == 2 else None)
+        self.apply(self.portal_dark if self.portal_dark is not None else self.from_gsettings())
+
+    def start(self):
+        try:
+            self.dbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            self.dbus = None
+        got_portal = False
+        if self.dbus is not None:
+            args = GLib.Variant("(ss)", (PORTAL_NAMESPACE, PORTAL_KEY))
+            for method in ("ReadOne", "Read"):
+                try:
+                    result = self.dbus.call_sync(
+                        PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE, method,
+                        args, GLib.VariantType("(v)"),
+                        Gio.DBusCallFlags.NONE, 1500, None)
+                    self.on_portal_value(result.unpack()[0])
+                    got_portal = True
+                    break
+                except GLib.Error:
+                    continue
+            try:
+                self.dbus.signal_subscribe(
+                    None, PORTAL_IFACE, "SettingChanged",
+                    PORTAL_PATH, PORTAL_NAMESPACE, Gio.DBusSignalFlags.NONE,
+                    self.on_setting_changed)
+            except GLib.Error:
+                pass
+        if not got_portal:
+            self.apply(self.from_gsettings())
+
+    def on_setting_changed(self, conn, sender, path, iface, signal, params):
+        namespace, key, value = params.unpack()
+        if namespace == PORTAL_NAMESPACE and key == PORTAL_KEY:
+            self.on_portal_value(value)
+
+
 class FilesApp(Gtk.Application):
     def __init__(self):
         Gtk.Application.__init__(
@@ -2001,6 +2124,12 @@ class FilesApp(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self.start_uri = None
+        self.system_theme = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.system_theme = SystemTheme()
+        self.system_theme.start()
 
     def do_activate(self):
         window = self.get_active_window()
