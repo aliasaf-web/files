@@ -1,13 +1,13 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`. Version: **1.4**.
+Display name: **Files**. Command: `files`. Version: **1.5**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.4_all.deb
-sudo apt install ./files_1.4_all.deb
+sh build.sh          # produces files_1.5_all.deb
+sudo apt install ./files_1.5_all.deb
 ```
 
 The package declares `Conflicts: files-app`, so apt automatically removes the
@@ -28,7 +28,7 @@ Launch **Files** from the applications menu, or run `files` in a terminal.
 
 ## Dependencies (Debian 13 / trixie)
 
-`python3`, `python3-gi`, `gir1.2-gtk-3.0`, `adwaita-icon-theme`, `hicolor-icon-theme`, `gvfs`, `gvfs-daemons`, `gvfs-backends`, `udisks2`, `shared-mime-info`, `xdg-utils`.
+`python3`, `python3-gi`, `gir1.2-gtk-3.0`, `adwaita-icon-theme`, `gnome-themes-extra-data`, `hicolor-icon-theme`, `gvfs`, `gvfs-daemons`, `gvfs-backends`, `udisks2`, `shared-mime-info`, `xdg-utils`.
 
 ## Rebuild
 
@@ -37,6 +37,10 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.5
+
+- Added `gnome-themes-extra-data` to package dependencies so the `Adwaita-dark` GTK 3 theme stylesheet is installed automatically — dark mode works out of the box on desktop spins that select `Adwaita-dark` (e.g. Tessera), in addition to stock Debian GNOME.
 
 ## Changes in 1.4
 
