@@ -22,7 +22,7 @@ from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf, Pango  # noqa: E402
 
 APP_ID = "io.github.aliasaf_web.files"
 APP_NAME = "Files"
-VERSION = "1.5"
+VERSION = "1.6"
 URI_TRASH = "trash:///"
 URI_COMPUTER = "computer:///"
 
@@ -708,8 +708,13 @@ class FilesWindow(Gtk.ApplicationWindow):
             for name, icon, uri, vol, mount, drive in devices:
                 row = self.add_side_row(name, icon, "device", uri, removable=True)
                 row.volume = vol
+                row.drive = drive
                 def on_eject(button, row=row, v=vol, m=mount, d=drive):
-                    self.unmount_device(row, v, m, d)
+                    current_mount = m or (v.get_mount() if v else None)
+                    if current_mount is not None:
+                        self.unmount_device(row, v, current_mount, d)
+                    else:
+                        self.eject_device(row)
                 row.eject_button.connect("clicked", on_eject)
                 row.eject_button.set_sensitive(bool(mount or vol))
         self.sidebar.show_all()
@@ -749,15 +754,18 @@ class FilesWindow(Gtk.ApplicationWindow):
         if kind == "device" and not uri:
             vol = getattr(row, "volume", None)
             if vol is not None:
+                operation = Gtk.MountOperation.new()
+                operation.set_parent(self)
                 def mounted(obj, result, data):
                     try:
                         vol.mount_finish(result)
                         mount = vol.get_mount()
                         if mount and mount.get_default_location():
+                            self.status("Device mounted")
                             self.navigate(mount.get_default_location())
                     except GLib.Error as exc:
                         self.show_error("Could not mount device:\n" + exc.message)
-                vol.mount(Gio.MountMountFlags.NONE, None, mounted, None)
+                vol.mount(Gio.MountMountFlags.NONE, operation, None, mounted, None)
             return
         if uri:
             self.navigate(uri)
@@ -842,7 +850,11 @@ class FilesWindow(Gtk.ApplicationWindow):
                         mount = m
                         vol = m.get_volume()
                         break
+        if vol is None and getattr(row, "volume", None) is not None:
+            vol = row.volume
         drive = (vol.get_drive() if vol else None) or (mount.get_drive() if mount else None)
+        if drive is None and getattr(row, "drive", None) is not None:
+            drive = row.drive
         return vol, mount, drive
 
     def unmount_device(self, row_or_button, vol=None, mount=None, drive=None):
@@ -855,7 +867,7 @@ class FilesWindow(Gtk.ApplicationWindow):
         if target is None:
             self.show_error("Device is not mounted")
             return
-        operation = Gio.MountOperation.new()
+        operation = Gtk.MountOperation.new()
         operation.set_parent(self)
         def done(obj, result, data):
             try:
@@ -881,7 +893,7 @@ class FilesWindow(Gtk.ApplicationWindow):
                 self.rebuild_sidebar()
             except GLib.Error as exc:
                 self.show_error("Could not eject:\n" + exc.message)
-        drive.eject_with_operation(Gio.MountUnmountFlags.NONE, Gio.MountOperation.new(), done, None)
+        drive.eject_with_operation(Gio.MountUnmountFlags.NONE, Gtk.MountOperation.new(), done, None)
 
     # ------------------------------------------------------------------
     # Navigation

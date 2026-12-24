@@ -1,13 +1,13 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`. Version: **1.5**.
+Display name: **Files**. Command: `files`. Version: **1.6**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.5_all.deb
-sudo apt install ./files_1.5_all.deb
+sh build.sh          # produces files_1.6_all.deb
+sudo apt install ./files_1.6_all.deb
 ```
 
 The package declares `Conflicts: files-app`, so apt automatically removes the
@@ -37,6 +37,11 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.6
+
+- Fixed clicking unmounted USB sticks / memory cards in Devices: `Gio.Volume.mount()` was called with the completion callback in the `cancellable` argument, so the device never mounted or opened. It now passes a `Gtk.MountOperation` with the parent window and the callback in the correct position, and navigates to the mounted folder (this also fixes `set_parent()` in unmount).
+- The ⏏ button on an unmounted device now ejects it safely instead of showing "Device is not mounted"; unmounted volumes are also tracked on their sidebar row so eject/right-click actions work before mounting.
 
 ## Changes in 1.5
 

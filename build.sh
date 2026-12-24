@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the real Debian package: files_1.5_all.deb
+# Build the real Debian package: files_1.6_all.deb
 set -e
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -29,7 +29,7 @@ done
 # Control metadata
 cat > "$PKG/DEBIAN/control" <<'EOF'
 Package: files
-Version: 1.5
+Version: 1.6
 Section: utils
 Priority: optional
 Architecture: all
@@ -104,5 +104,5 @@ License: GPL-3+
  License version 3 can be found in /usr/share/common-licenses/GPL-3.
 EOF
 
-dpkg-deb --root-owner-group --build "$PKG" "$OUT/files_1.5_all.deb"
-echo "Built: $OUT/files_1.5_all.deb"
+dpkg-deb --root-owner-group --build "$PKG" "$OUT/files_1.6_all.deb"
+echo "Built: $OUT/files_1.6_all.deb"
