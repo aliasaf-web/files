@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="sheet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#eaf1ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#bg)"/>
+  <rect x="9" y="9" width="110" height="110" rx="23" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
+  <!-- folder tab peeking out behind the document -->
+  <path d="M26 42 h23 l6 7 h43 a4 4 0 0 1 4 4 v42 a4 4 0 0 1 -4 4 H26 a4 4 0 0 1 -4 -4 V46 a4 4 0 0 1 4 -4 z" fill="#f59e0b"/>
+  <!-- document / file sheet -->
+  <path d="M38 26 h36 l20 20 v58 a4 4 0 0 1 -4 4 H38 a4 4 0 0 1 -4 -4 V30 a4 4 0 0 1 4 -4 z" fill="url(#sheet)"/>
+  <path d="M74 26 v16 a4 4 0 0 0 4 4 h16 z" fill="#bfdbfe"/>
+  <g fill="#60a5fa">
+    <rect x="46" y="60" width="36" height="5" rx="2.5"/>
+    <rect x="46" y="72" width="36" height="5" rx="2.5"/>
+    <rect x="46" y="84" width="24" height="5" rx="2.5"/>
+  </g>
+</svg>
