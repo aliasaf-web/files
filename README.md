@@ -1,28 +1,30 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`.
+Display name: **Files**. Command: `files`. Version: **1.2**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.0_all.deb
-sudo apt install ./files_1.0_all.deb
+sh build.sh          # produces files_1.2_all.deb
+sudo apt install ./files_1.2_all.deb
 ```
 
-> Note: if another package already owns `/usr/bin/files` (for example
-> `files-app`), remove it first: `sudo apt purge files-app`.
+The package declares `Conflicts: files-app`, so apt automatically removes the
+`files-app` package if it owns `/usr/bin/files`. This package registers
+`inode/directory` in its desktop entry; if another file manager remains your
+default, set it with `xdg-mime default files.desktop inode/directory`.
 
 Launch **Files** from the applications menu, or run `files` in a terminal.
 
 ## Features
 
 - **Places**: Home, Desktop, Documents, Downloads, Music, Pictures, Videos (from XDG user dirs), **Bin** (Trash, with Restore / Empty Bin), **Computer** (filesystem roots and all mounts, including `/bin` via `/usr/bin` on usrmerged Debian 13).
-- **Bookmarks**: reads `~/.config/gtk-3.0/bookmarks`; `Ctrl+D` to add/remove.
+- **Bookmarks**: reads `~/.config/gtk-3.0/bookmarks`; `Ctrl+D` to add/remove (atomic writes).
 - **Devices**: USB sticks, SD cards, optical drives and other removable volumes appear and vanish live via `Gio.VolumeMonitor`; unmount/eject buttons and right-click menu.
-- **Views**: icon grid and detail list (Name, Size, Type, Modified, Permissions), sortable columns, breadcrumb path bar, `Ctrl+L` location entry with completion, `Ctrl+F` recursive search, `Ctrl+H` hidden files.
-- **Operations**: open with default app / Open With, New Folder (`Ctrl+N`), New Empty File, Rename (`F2`), Cut/Copy/Paste (`Ctrl+X/C/V`), drag and drop, Move to Bin (`Delete`), permanent delete (`Shift+Delete`), Restore from Bin, Properties with editable POSIX permissions, Open in Terminal.
-- **Icons**: system MIME icons and image thumbnails; the app itself ships a document/file icon in `hicolor` (SVG + PNG sizes).
+- **Views**: icon grid and detail list (Name, Size, Type, Modified, Permissions), sortable columns with preserved sort order, breadcrumb path bar, `Ctrl+L` location entry with completion, `Ctrl+F` recursive search, `Ctrl+H` hidden files.
+- **Operations**: open with default app / Open With, New Folder (`Ctrl+N`), New Empty File, Rename (`F2`), Cut/Copy/Paste (`Ctrl+X/C/V`) with `text/uri-list` clipboard interoperability, drag and drop, Move to Bin (`Delete`), permanent delete (`Shift+Delete`, symlink-safe), Restore from Bin, Properties with editable POSIX permissions, Open in Terminal.
+- **Icons**: system MIME icons and grid-view image thumbnails; the app itself ships a document/file icon in `hicolor` (SVG + PNG sizes).
 
 ## Dependencies (Debian 13 / trixie)
 
@@ -35,6 +37,19 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.2
+
+- Fixed right-click context menus (files and sidebar): call `menu.show_all()` and `popup_at_pointer()` so menus actually appear.
+- Fixed free-space status bar: use GIO attribute `filesystem::free` instead of nonexistent `filesystem::free-size`.
+
+## Changes in 1.1
+
+- Fixed `Ctrl+L` location bar and search submission (removed conflicting global Return shortcut).
+- Made permanent delete / Empty Bin symlink-safe (`NOFOLLOW_SYMLINKS`).
+- Added real `text/uri-list` clipboard ownership for interop with other file managers, and moved clipboard clearing to the GTK main thread.
+- Fixed search item count, sort-order preservation, oversized list thumbnails, duplicate/invalid context-menu entries, file paths in the location bar, `file://` path completion, drag-and-drop completion reporting, mount query error handling, drive hot-plug signals, truncated folder-size indication, and non-atomic bookmark writes.
+- Updated Debian metadata (`Conflicts: files-app`, `Homepage`, `Vcs-*`, maintainer) and namespaced the D-Bus application ID to `io.github.aliasaf_web.files`.
 
 ## License
 
