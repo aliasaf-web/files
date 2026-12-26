@@ -1,13 +1,13 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`. Version: **1.7**.
+Display name: **Files**. Command: `files`. Version: **1.8**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.7_all.deb
-sudo apt install ./files_1.7_all.deb
+sh build.sh          # produces files_1.8_all.deb
+sudo apt install ./files_1.8_all.deb
 ```
 
 The package declares `Conflicts: files-app`, so apt automatically removes the
@@ -37,6 +37,10 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.8
+
+- Fixed eject/unmount on USB sticks: `unmount_with_operation()` and `eject_with_operation()` were called with the completion callback in the `cancellable` argument (4 args instead of 5), so unmount/eject never completed. Eject now unmounts all mounted volumes on the drive and then calls `drive.eject_with_operation()` with the correct arguments, navigating away if the open folder was on that device.
 
 ## Changes in 1.7
 

@@ -22,7 +22,7 @@ from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf, Pango  # noqa: E402
 
 APP_ID = "io.github.aliasaf_web.files"
 APP_NAME = "Files"
-VERSION = "1.7"
+VERSION = "1.8"
 URI_TRASH = "trash:///"
 URI_COMPUTER = "computer:///"
 
@@ -897,30 +897,72 @@ class FilesWindow(Gtk.ApplicationWindow):
                     self.navigate(Gio.File.new_for_path(GLib.get_home_dir()).get_uri())
             except GLib.Error as exc:
                 self.show_error("Could not unmount:\n" + exc.message)
-        target.unmount_with_operation(Gio.MountUnmountFlags.NONE, operation, done, None)
+        target.unmount_with_operation(Gio.MountUnmountFlags.NONE, operation, None, done, None)
 
     def eject_device(self, row):
         vol, mount, drive = self.device_from_row(row)
         current_mount = mount or (vol.get_mount() if vol else None)
-        if drive is None or not drive.can_eject():
-            if current_mount is not None:
-                self.unmount_device(row, vol, current_mount, drive)
+        monitor = getattr(self, "monitor", None) or Gio.VolumeMonitor.get()
+        drive_ptr = gobject_pointer(drive) if drive is not None else None
+
+        def same_drive(obj):
+            return obj is not None and gobject_pointer(obj) == drive_ptr
+
+        # GIO's drive.eject_with_operation() can report success without
+        # unmounting USB mass-storage volumes, so unmount every mounted volume
+        # on this drive first, then ask the drive to eject.
+        mounts = []
+        roots = []
+        for m in monitor.get_mounts():
+            md = m.get_drive()
+            mv = m.get_volume()
+            belongs = (drive_ptr is not None and
+                       (same_drive(md) or (mv is not None and same_drive(mv.get_drive()))))
+            if belongs or (current_mount is not None and m == current_mount):
+                mounts.append(m)
+                loc = m.get_default_location()
+                if loc:
+                    roots.append(loc.get_uri())
+        if not mounts and current_mount is not None:
+            mounts.append(current_mount)
+            loc = current_mount.get_default_location()
+            if loc:
+                roots.append(loc.get_uri())
+
+        def finish_eject():
+            self.rebuild_sidebar()
+            if self.current_uri and any(self.current_uri.startswith(r) for r in roots):
+                self.navigate(Gio.File.new_for_path(GLib.get_home_dir()).get_uri())
+            if drive is not None and drive.can_eject():
+                operation = Gtk.MountOperation.new()
+                operation.set_parent(self)
+                def done(obj, result, data):
+                    try:
+                        drive.eject_with_operation_finish(result)
+                        self.status("Device ejected safely")
+                    except GLib.Error as exc:
+                        self.show_error("Could not eject:\n" + exc.message)
+                drive.eject_with_operation(Gio.MountUnmountFlags.NONE, operation, None, done, None)
             else:
-                self.show_error("This device cannot be ejected")
-            return
-        operation = Gtk.MountOperation.new()
-        operation.set_parent(self)
-        root = current_mount.get_default_location() if current_mount else None
-        def done(obj, result, data):
-            try:
-                drive.eject_with_operation_finish(result)
-                self.status("Device ejected safely")
-                self.rebuild_sidebar()
-                if root and self.current_uri and self.current_uri.startswith(root.get_uri()):
-                    self.navigate(Gio.File.new_for_path(GLib.get_home_dir()).get_uri())
-            except GLib.Error as exc:
-                self.show_error("Could not eject:\n" + exc.message)
-        drive.eject_with_operation(Gio.MountUnmountFlags.NONE, operation, done, None)
+                self.status("Device unmounted safely")
+
+        def unmount_next(index):
+            if index >= len(mounts):
+                finish_eject()
+                return
+            target = mounts[index]
+            operation = Gtk.MountOperation.new()
+            operation.set_parent(self)
+            def done(obj, result, data):
+                try:
+                    target.unmount_with_operation_finish(result)
+                except GLib.Error as exc:
+                    self.show_error("Could not unmount:\n" + exc.message)
+                    return
+                unmount_next(index + 1)
+            target.unmount_with_operation(Gio.MountUnmountFlags.NONE, operation, None, done, None)
+
+        unmount_next(0)
 
     # ------------------------------------------------------------------
     # Navigation
