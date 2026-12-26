@@ -1,13 +1,13 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`. Version: **1.9**.
+Display name: **Files**. Command: `files`. Version: **1.10**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.9_all.deb
-sudo apt install ./files_1.9_all.deb
+sh build.sh          # produces files_1.10_all.deb
+sudo apt install ./files_1.10_all.deb
 ```
 
 The package declares `Conflicts: files-app`, so apt automatically removes the
@@ -37,6 +37,12 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.10
+
+Two follow-up audit fixes on 1.9:
+- **`run_bg()` always dispatches its completion callback on the GTK main thread**, even when the window is destroyed mid-operation, and the DnD `finished()` callback is idempotent and exception-safe — so a `Gdk.DragContext` always receives `context.finish()` instead of hanging unfinished.
+- **Inaccessible CLI file arguments** now fall back to the file's parent folder when `query_info()` fails, instead of trying to navigate to the file URI itself.
 
 ## Changes in 1.9
 

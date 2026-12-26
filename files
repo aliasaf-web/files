@@ -22,7 +22,7 @@ from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf, Pango  # noqa: E402
 
 APP_ID = "io.github.aliasaf_web.files"
 APP_NAME = "Files"
-VERSION = "1.9"
+VERSION = "1.10"
 URI_TRASH = "trash:///"
 URI_COMPUTER = "computer:///"
 
@@ -1696,8 +1696,16 @@ class FilesWindow(Gtk.ApplicationWindow):
         action = context.get_selected_action()
         cut = (action == Gdk.DragAction.MOVE)
         dest_dir = Gio.File.new_for_uri(self.current_uri)
+        done = [False]
         def finished(errors, clear_clipboard):
-            context.finish(not errors and not self._destroyed, cut and not self._destroyed, time)
+            if done[0]:
+                return
+            done[0] = True
+            try:
+                context.finish(not errors and not self._destroyed,
+                               cut and not self._destroyed, time)
+            except (GLib.Error, RuntimeError):
+                pass
         try:
             self.run_bg(lambda: self.do_paste(uris, dest_dir, cut), on_done=finished)
         except Exception:
@@ -1720,8 +1728,9 @@ class FilesWindow(Gtk.ApplicationWindow):
                     errors = list(result)
             except Exception as exc:
                 errors.append(str(exc))
-            if self._destroyed:
-                return
+            # Always dispatch on the GTK main thread, even if the window was
+            # destroyed while the worker ran: after_bg() then invokes on_done()
+            # safely so e.g. a Gdk.DragContext always receives context.finish().
             GLib.idle_add(self.after_bg, errors, clear_clipboard, on_done)
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2317,7 +2326,12 @@ class FilesApp(Gtk.Application):
                         select_uri = target.get_uri()
                         target = parent
             except GLib.Error:
-                pass
+                # Inaccessible file (missing, no permission, broken link):
+                # fall back safely to its parent instead of trying to open
+                # the file URI as a folder.
+                parent = target.get_parent()
+                if parent is not None:
+                    target = parent
             uri = target.get_uri()
         window = self.get_active_window()
         if window is None:
