@@ -22,7 +22,7 @@ from gi.repository import Gtk, Gio, GLib, Gdk, GdkPixbuf, Pango  # noqa: E402
 
 APP_ID = "io.github.aliasaf_web.files"
 APP_NAME = "Files"
-VERSION = "1.8"
+VERSION = "1.9"
 URI_TRASH = "trash:///"
 URI_COMPUTER = "computer:///"
 
@@ -259,6 +259,7 @@ class FilesWindow(Gtk.ApplicationWindow):
         self.clipboard_uris = []
         self._search_timer = None
         self._busy = False
+        self._destroyed = False
         self._favorites = self.build_places()
 
         self.store = Gtk.ListStore(*STORE_TYPES)
@@ -716,7 +717,7 @@ class FilesWindow(Gtk.ApplicationWindow):
                     self.eject_device(row)
                 row.eject_button.connect("clicked", on_eject)
                 row.eject_button.set_sensitive(
-                    bool(drive and drive.can_eject()) or bool(mount or vol))
+                    bool(drive and drive.can_eject()) or bool(mount))
         self.sidebar.show_all()
         self.update_sidebar_selection()
 
@@ -943,8 +944,10 @@ class FilesWindow(Gtk.ApplicationWindow):
                     except GLib.Error as exc:
                         self.show_error("Could not eject:\n" + exc.message)
                 drive.eject_with_operation(Gio.MountUnmountFlags.NONE, operation, None, done, None)
-            else:
+            elif mounts:
                 self.status("Device unmounted safely")
+            else:
+                self.status("Device cannot be ejected")
 
         def unmount_next(index):
             if index >= len(mounts):
@@ -1142,13 +1145,22 @@ class FilesWindow(Gtk.ApplicationWindow):
             col, order = C_NAME, Gtk.SortType.ASCENDING
         self.store.set_sort_column_id(col, order)
 
-    def recursive_search(self, root, limit=3000):
+    def recursive_search(self, root, limit=3000, max_dirs=10000):
         stack = [root]
+        visited = set()
         found = 0
-        while stack and found < limit:
+        while stack and found < limit and len(visited) < max_dirs:
             current = stack.pop()
+            key = current.get_path() or current.get_uri()
+            if key is None or key in visited:
+                continue
+            visited.add(key)
             try:
-                enumerator = current.enumerate_children(COMMON_ATTRS, Gio.FileQueryInfoFlags.NONE, None)
+                enumerator = current.enumerate_children(
+                    COMMON_ATTRS, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
+            except GLib.Error:
+                continue
+            try:
                 while True:
                     info = enumerator.next_file(None)
                     if info is None:
@@ -1175,9 +1187,10 @@ class FilesWindow(Gtk.ApplicationWindow):
                         found += 1
                     if is_dir:
                         stack.append(child)
-                enumerator.close(None)
             except GLib.Error:
                 pass
+            finally:
+                enumerator.close(None)
 
     def load_computer(self):
         self.update_status(0)
@@ -1492,6 +1505,13 @@ class FilesWindow(Gtk.ApplicationWindow):
             return
         if text == "~" or text.startswith("~/"):
             text = os.path.expanduser(text)
+        elif not text.startswith("/") and not URI_SCHEME.match(text):
+            # Resolve relative paths against the current folder (or home when
+            # viewing a virtual location such as Bin or Computer).
+            base = None
+            if self.current_uri and self.current_uri.startswith("file://"):
+                base = Gio.File.new_for_uri(self.current_uri).get_path()
+            text = os.path.normpath(os.path.join(base or GLib.get_home_dir(), text))
         gfile = None
         if text.startswith("/") or text.startswith("file://"):
             gfile = Gio.File.new_for_uri(text) if text.startswith("file://") else Gio.File.new_for_path(text)
@@ -1622,15 +1642,24 @@ class FilesWindow(Gtk.ApplicationWindow):
                 if cut and uri.startswith("file://"):
                     if src.get_parent() and src.get_parent().get_uri() == dest_dir.get_uri():
                         continue  # cutting and pasting into the same folder is a no-op
-                    src.move(dest, Gio.FileCopyFlags.NONE, None, None)
+                    try:
+                        src.move(dest, Gio.FileCopyFlags.NONE, None, None)
+                    except GLib.Error as exc:
+                        # g_file_move() uses a copy+delete fallback that cannot
+                        # move directories across filesystems; do it explicitly.
+                        if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.WOULD_RECURSE):
+                            copy_tree(src, dest)
+                            delete_recursive(src)
+                        else:
+                            raise
                 else:
                     if src.get_uri() == dest.get_uri():
                         continue
-                    src.copy(dest, Gio.FileCopyFlags.NONE, None, None)
+                    copy_tree(src, dest)
             except GLib.Error as exc:
                 errors.append("%s: %s" % (uri, exc.message))
-        if cut:
-            clear_clipboard = True
+        # Only consume the cut clipboard when every item actually succeeded.
+        clear_clipboard = bool(cut and not errors)
         return errors, clear_clipboard
 
     def setup_dnd(self):
@@ -1668,7 +1697,7 @@ class FilesWindow(Gtk.ApplicationWindow):
         cut = (action == Gdk.DragAction.MOVE)
         dest_dir = Gio.File.new_for_uri(self.current_uri)
         def finished(errors, clear_clipboard):
-            context.finish(not errors, cut, time)
+            context.finish(not errors and not self._destroyed, cut and not self._destroyed, time)
         try:
             self.run_bg(lambda: self.do_paste(uris, dest_dir, cut), on_done=finished)
         except Exception:
@@ -1691,10 +1720,16 @@ class FilesWindow(Gtk.ApplicationWindow):
                     errors = list(result)
             except Exception as exc:
                 errors.append(str(exc))
+            if self._destroyed:
+                return
             GLib.idle_add(self.after_bg, errors, clear_clipboard, on_done)
         threading.Thread(target=worker, daemon=True).start()
 
     def after_bg(self, errors, clear_clipboard=False, on_done=None):
+        if self._destroyed:
+            if on_done is not None:
+                on_done(errors, False)
+            return False
         self._busy = False
         if clear_clipboard:
             self.cut_uris = set()
@@ -2039,6 +2074,7 @@ class FilesWindow(Gtk.ApplicationWindow):
         self.connect("destroy", self._disconnect_monitor)
 
     def _disconnect_monitor(self, *args):
+        self._destroyed = True
         for hid in getattr(self, "_monitor_handlers", []):
             if self.monitor.handler_is_connected(hid):
                 self.monitor.disconnect(hid)
@@ -2047,6 +2083,8 @@ class FilesWindow(Gtk.ApplicationWindow):
         self.monitor = None
 
     def on_monitor_change(self):
+        if self._destroyed:
+            return False
         GLib.idle_add(self.rebuild_sidebar)
         if self.current_uri == URI_COMPUTER:
             GLib.idle_add(self.load_current)
@@ -2067,6 +2105,31 @@ def delete_permanent(gfile):
         gfile.delete(None)
         return
     delete_recursive(gfile)
+
+
+def copy_tree(src, dest):
+    """Copy a file or directory tree with GIO, never following symlinks."""
+    info = src.query_info("standard::type", Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
+    kind = info.get_file_type()
+    if kind == Gio.FileType.DIRECTORY:
+        dest.make_directory(None)
+        enumerator = src.enumerate_children(
+            "standard::name", Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None)
+        try:
+            names = []
+            while True:
+                child_info = enumerator.next_file(None)
+                if child_info is None:
+                    break
+                names.append(child_info.get_name())
+        finally:
+            enumerator.close(None)
+        for name in names:
+            copy_tree(src.get_child(name), dest.get_child(name))
+    else:
+        flags = (Gio.FileCopyFlags.NOFOLLOW_SYMLINKS
+                 if kind == Gio.FileType.SYMBOLIC_LINK else Gio.FileCopyFlags.NONE)
+        src.copy(dest, flags, None, None)
 
 
 def delete_recursive(gfile):
@@ -2222,6 +2285,7 @@ class FilesApp(Gtk.Application):
             flags=Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
         self.start_uri = None
+        self.start_select_uri = None
         self.system_theme = None
 
     def do_startup(self):
@@ -2234,27 +2298,37 @@ class FilesApp(Gtk.Application):
         if window is None:
             window = FilesWindow(self, self.start_uri)
             window.show_all()
+            if self.start_select_uri:
+                GLib.idle_add(window.select_by_uri, self.start_select_uri)
+                self.start_select_uri = None
         else:
             window.present()
 
     def do_open(self, files, hint):
         uri = None
+        select_uri = None
         if files:
             target = files[0]
             try:
                 info = target.query_info("standard::type", Gio.FileQueryInfoFlags.NONE, None)
                 if info.get_file_type() != Gio.FileType.DIRECTORY:
-                    target = target.get_parent() or target
+                    parent = target.get_parent()
+                    if parent:
+                        select_uri = target.get_uri()
+                        target = parent
             except GLib.Error:
                 pass
             uri = target.get_uri()
         window = self.get_active_window()
         if window is None:
             self.start_uri = uri
+            self.start_select_uri = select_uri
             self.do_activate()
         else:
             if uri:
                 window.navigate(uri)
+            if select_uri:
+                GLib.idle_add(window.select_by_uri, select_uri)
             window.present()
 
     def do_command_line(self, command_line):

@@ -1,13 +1,13 @@
 # Files — a simple native file manager for Debian 13
 
 A lightweight GTK 3 + GIO/GVfs file manager packaged as a real `.deb`.
-Display name: **Files**. Command: `files`. Version: **1.8**.
+Display name: **Files**. Command: `files`. Version: **1.9**.
 
 ## Install
 
 ```sh
-sh build.sh          # produces files_1.8_all.deb
-sudo apt install ./files_1.8_all.deb
+sh build.sh          # produces files_1.9_all.deb
+sudo apt install ./files_1.9_all.deb
 ```
 
 The package declares `Conflicts: files-app`, so apt automatically removes the
@@ -37,6 +37,18 @@ sh build.sh [output-directory]
 ```
 
 The script stages `pkg/` and runs `dpkg-deb --build`. Requires only `dpkg-deb`.
+
+## Changes in 1.9
+
+Independent audit fixes ([FILES_AUDIT_1_8_INDEPENDENT.md](../FILES_AUDIT_1_8_INDEPENDENT.md)):
+- **Recursive folder copy/paste and drag-and-drop**: `copy_tree()` copies directory trees via GIO without following symlinks; cross-filesystem cut/move of folders falls back to copy + delete when `g_file_move()` returns `G_IO_ERROR_WOULD_RECURSE`.
+- **Cut clipboard** is now cleared only when every cut item succeeded, so partial failures leave valid sources on the clipboard.
+- **Recursive search** uses `Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS`, a visited-folder set, and a directory cap to prevent symlink cycles and UI freezes.
+- **Background operations** no longer refresh or show error dialogs on a destroyed window.
+- `build.sh [output-directory]` now creates the output directory if missing.
+- **Relative location-bar paths** (e.g. `Documents`, `../Pictures`) resolve against the current folder or home directory.
+- The **Eject button** is insensitive on unmounted, non-ejectable devices, and status is only reported when something was actually unmounted/ejected.
+- **`files /path/to/file.txt`** now opens the parent folder and selects the file instead of just opening the parent.
 
 ## Changes in 1.8
 
