@@ -8,7 +8,7 @@ Download the .deb from [Releases](https://github.com/aliasaf-web/files/releases/
 
 - Double-click to open. Right-click an item for Open With, rename, properties and archive actions. Select multiple items with Ctrl or Shift.
 - Drag to copy. Use Cut and Paste inside Files to move. Existing names stop a batch. Earlier operations and partial copies can remain. Moving directories between different filesystems may require copying, verifying, then trashing the originals.
-- Delete sends items to Trash. Select an item in Trash and choose Restore from Trash. Files does not fall back to permanent deletion.
+- Delete sends items to Trash. Open Trash and choose Restore Selected to recover items. Empty Trash permanently removes everything in Trash after confirmation, including hidden and filtered items. Cancel is the default.
 - Search matches names in the current folder. Image previews load for local images under 32 MiB supported by GdkPixbuf.
 - ZIP compression uses the first selected name. Extraction creates a separate folder beside the archive. Both commands use Debian’s bsdtar.
 - Choose System, Light or Dark under Appearance. View preferences and bookmarks are saved in `$XDG_CONFIG_HOME/aliasaf-files.ini` (normally `~/.config/aliasaf-files.ini`).

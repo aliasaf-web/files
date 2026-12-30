@@ -11,12 +11,12 @@ typedef struct {
     GtkCustomSorter *sort;
     GPtrArray *history;
     guint pos;
-    char *query;
+    char *query, *raw_query;
 } Tab;
 
 static GtkWindow *window;
 static GtkNotebook *tabs;
-static GtkWidget *location, *search, *places, *status, *menu, *back, *forward;
+static GtkWidget *location, *search, *places, *status, *menu, *back, *forward, *side, *trash_bar, *empty_button;
 static GVolumeMonitor *monitor;
 static GKeyFile *prefs;
 static char *config;
@@ -110,8 +110,9 @@ static void sync_bar(Tab *t) {
     syncing=TRUE;
     g_autofree char *path=g_file_get_parse_name(current(t));
     gtk_editable_set_text(GTK_EDITABLE(location),path);
-    gtk_editable_set_text(GTK_EDITABLE(search),t->query?t->query:"");
+    gtk_editable_set_text(GTK_EDITABLE(search),t->raw_query?t->raw_query:"");
     gtk_widget_set_visible(search,t->query!=NULL);
+    gtk_widget_set_visible(trash_bar,g_file_has_uri_scheme(current(t),"trash"));
     gtk_widget_set_sensitive(back,t->pos>0);
     gtk_widget_set_sensitive(forward,t->pos+1<t->history->len);
     syncing=FALSE;
@@ -124,11 +125,15 @@ static void navigate(Tab *t,GFile *f,gboolean record) {
         t->pos=t->history->len-1;
     }
     g_clear_pointer(&t->query,g_free);
+    g_clear_pointer(&t->raw_query,g_free);
     gtk_filter_changed(GTK_FILTER(t->filter),GTK_FILTER_CHANGE_DIFFERENT);
     gtk_directory_list_set_file(t->dir,f);
     g_autofree char *base=g_file_get_basename(f);
     g_autofree char *title=g_filename_display_name(base?base:"/");
-    gtk_label_set_text(GTK_LABEL(t->title),g_file_has_uri_scheme(f,"trash")?"Trash":title);
+    g_autoptr(GFile) parent=g_file_get_parent(f);
+    const char *label=g_file_has_uri_scheme(f,"trash") && !parent?"Trash":title;
+    gtk_label_set_text(GTK_LABEL(t->title),label);
+    gtk_widget_set_tooltip_text(t->title,label);
     if(t==active()) sync_bar(t);
 }
 static void refresh(void) {
@@ -284,6 +289,7 @@ static void free_tab(gpointer p) {
     g_object_unref(t->selection);
     g_ptr_array_unref(t->history);
     g_free(t->query);
+    g_free(t->raw_query);
     g_free(t);
 }
 static void close_tab(GtkWidget *w,Tab *t) {
@@ -303,6 +309,7 @@ static void new_tab(GFile *f) {
     g_object_set_data_full(G_OBJECT(t->page),"tab",t,free_tab);
     GtkWidget *label=box(FALSE,4),*close=button("window-close-symbolic","Close tab",NULL);
     t->title=gtk_label_new(NULL);
+    gtk_widget_set_size_request(t->title,96,-1);
     gtk_label_set_max_width_chars(GTK_LABEL(t->title),18);
     gtk_label_set_ellipsize(GTK_LABEL(t->title),PANGO_ELLIPSIZE_END);
     add(label,t->title); add(label,close);
@@ -329,7 +336,9 @@ static void changed(GtkEditable *entry,gpointer data) {
     if(syncing || !active()) return;
     Tab *t=active();
     g_free(t->query);
-    t->query=g_utf8_casefold(gtk_editable_get_text(entry),-1);
+    g_free(t->raw_query);
+    t->raw_query=g_strdup(gtk_editable_get_text(entry));
+    t->query=g_utf8_casefold(t->raw_query,-1);
     gtk_filter_changed(GTK_FILTER(t->filter),GTK_FILTER_CHANGE_DIFFERENT);
 }
 
@@ -379,9 +388,23 @@ invalid:
 static void work(GTask *task,gpointer source,gpointer data,GCancellable *cancel) {
     Batch *b=data;
     GError *e=NULL;
+    if(!strcmp(b->op,"empty")) {
+        // Collect top-level Trash entries first. GVfs handles trashed trees.
+        // Neither the active tab nor any user-supplied path is a deletion target.
+        g_autoptr(GFile) root=g_file_new_for_uri("trash:///");
+        g_autoptr(GFileEnumerator) en=g_file_enumerate_children(root,"standard::name",
+            G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,&e);
+        while(en) {
+            g_autoptr(GFileInfo) i=g_file_enumerator_next_file(en,NULL,&e);
+            if(!i) break;
+            g_ptr_array_add(b->files,g_file_enumerator_get_child(en,i));
+        }
+        if(e) {g_task_return_error(task,e);return;}
+    }
     for(guint j=0;j<b->files->len;j++) {
         GFile *f=b->files->pdata[j];
-        if(!strcmp(b->op,"trash")) g_file_trash(f,NULL,&e);
+        if(!strcmp(b->op,"empty")) g_file_delete(f,NULL,&e);
+        else if(!strcmp(b->op,"trash")) g_file_trash(f,NULL,&e);
         else if(!strcmp(b->op,"restore")) {
             g_autoptr(GFileInfo) i=g_file_query_info(f,"trash::orig-path",0,NULL,&e);
             const char *path=i?g_file_info_get_attribute_byte_string(i,"trash::orig-path"):NULL;
@@ -396,6 +419,7 @@ static void work(GTask *task,gpointer source,gpointer data,GCancellable *cancel)
 }
 static void busy(int delta) {
     jobs+=delta;
+    gtk_widget_set_sensitive(empty_button,jobs==0);
     summary(active());
 }
 static void done(GObject *o,GAsyncResult *res,gpointer data) {
@@ -410,6 +434,23 @@ static void run_batch(const char *op,GPtrArray *files,GFile *dest) {
     g_task_set_task_data(task,b,batch_free);
     busy(1);
     g_task_run_in_thread(task,work);
+}
+static void confirm_empty(AdwAlertDialog *dialog,const char *response,gpointer data) {
+    if(strcmp(response,"empty") || jobs) return;
+    g_autoptr(GPtrArray) entries=g_ptr_array_new_with_free_func(g_object_unref);
+    g_autoptr(GFile) root=g_file_new_for_uri("trash:///");
+    run_batch("empty",entries,root);
+}
+static void ask_empty(void) {
+    if(jobs) return;
+    AdwAlertDialog *d=ADW_ALERT_DIALOG(adw_alert_dialog_new("Empty Trash?",
+        "All items in Trash will be permanently deleted, including hidden items and those outside your search. This cannot be undone."));
+    adw_alert_dialog_add_responses(d,"cancel","Cancel","empty","Empty Trash",NULL);
+    adw_alert_dialog_set_default_response(d,"cancel");
+    adw_alert_dialog_set_close_response(d,"cancel");
+    adw_alert_dialog_set_response_appearance(d,"empty",ADW_RESPONSE_DESTRUCTIVE);
+    g_signal_connect(d,"response",G_CALLBACK(confirm_empty),NULL);
+    adw_dialog_present(ADW_DIALOG(d),GTK_WIDGET(window));
 }
 static void receive(const GValue *v,GFile *dest,gboolean cut) {
     g_autoptr(GPtrArray) a=g_ptr_array_new_with_free_func(g_object_unref);
@@ -431,6 +472,7 @@ static void paste(GObject *o,GAsyncResult *res,gpointer data) {
     gboolean cut=cut_provider && cut_provider==gdk_clipboard_get_content(cb);
     if(v) receive(v,dest,cut);
     if(cut) { gdk_clipboard_set_content(cb,NULL); g_clear_object(&cut_provider); }
+    busy(-1);
     report(e);
 }
 static void completed(GObject *o,GAsyncResult *res,gpointer data) {
@@ -647,7 +689,8 @@ static void command(const char *name) {
     Tab *t=active();
     GFile *dir=current(t);
     GdkClipboard *cb=gtk_widget_get_clipboard(t->view);
-    if(IS("back")) { if(t->pos) navigate(t,t->history->pdata[--t->pos],FALSE); }
+    if(IS("empty")) ask_empty();
+    else if(IS("back")) { if(t->pos) navigate(t,t->history->pdata[--t->pos],FALSE); }
     else if(IS("forward")) { if(t->pos+1<t->history->len) navigate(t,t->history->pdata[++t->pos],FALSE); }
     else if(IS("up")) {
         g_autoptr(GFile) parent=g_file_get_parent(dir);
@@ -684,7 +727,10 @@ static void command(const char *name) {
         adw_style_manager_set_color_scheme(adw_style_manager_get_default(),scheme);
         g_key_file_set_integer(prefs,"View","scheme",scheme); save();
     } else if(IS("folder")||IS("file")) prompt(name,dir);
-    else if(IS("paste")) gdk_clipboard_read_value_async(cb,GDK_TYPE_FILE_LIST,0,NULL,paste,g_object_ref(dir));
+    else if(IS("paste")) {
+        busy(1);
+        gdk_clipboard_read_value_async(cb,GDK_TYPE_FILE_LIST,0,NULL,paste,g_object_ref(dir));
+    }
     else if(IS("terminal")) {
         GError *e=NULL;
         char *argv[]={"x-terminal-emulator",NULL};
@@ -756,8 +802,12 @@ static GtkWidget *menus(GtkWidget *parent) {
     return w;
 }
 static gboolean key(GtkEventControllerKey *ctl,guint k,guint code,GdkModifierType state,gpointer data) {
+    if(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) ||
+       gtk_widget_get_visible(menu)) return FALSE;
     GtkWidget *focus=gtk_window_get_focus(window);
-    gboolean editing=focus && GTK_IS_EDITABLE(focus);
+    gboolean editing=focus && (GTK_IS_EDITABLE(focus) ||
+        gtk_widget_is_ancestor(focus,location) || gtk_widget_is_ancestor(focus,search));
+    gboolean browsing=focus && (focus==active()->view || gtk_widget_is_ancestor(focus,active()->view));
     const char *cmd=NULL;
     k=gdk_keyval_to_lower(k);
     if(state&GDK_CONTROL_MASK) {
@@ -783,8 +833,8 @@ static gboolean key(GtkEventControllerKey *ctl,guint k,guint code,GdkModifierTyp
         if(k==GDK_KEY_Return)cmd="properties";
     } else if(k==GDK_KEY_Escape)cmd="escape";
     else if(k==GDK_KEY_F5)cmd="reload";
-    else if(!editing && k==GDK_KEY_Delete)cmd="trash";
-    else if(!editing && k==GDK_KEY_F2)cmd="rename";
+    else if(browsing && k==GDK_KEY_Delete)cmd="trash";
+    else if(browsing && k==GDK_KEY_F2)cmd="rename";
     if(cmd) command(cmd);
     return cmd!=NULL;
 }
@@ -819,9 +869,11 @@ static void activate(GApplication *app,gpointer data) {
     adw_header_bar_pack_end(ADW_HEADER_BAR(bar),button("view-grid-symbolic","Grid","grid"));
     adw_header_bar_pack_end(ADW_HEADER_BAR(bar),button("system-search-symbolic","Search this folder","search"));
     add(layout,body); gtk_widget_set_vexpand(body,TRUE);
-    GtkWidget *side=gtk_scrolled_window_new();
+    side=gtk_scrolled_window_new();
+    // Children expand within their row, never into the file pane.
+    gtk_widget_set_hexpand(side,FALSE);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(side),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(side,190,-1);
+    gtk_widget_set_size_request(side,196,-1);
     gtk_widget_add_css_class(side,"sidebar");
     places=box(TRUE,5); margin(places,10);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(side),places);
@@ -830,6 +882,21 @@ static void activate(GApplication *app,gpointer data) {
     search=gtk_search_entry_new();
     margin(search,8); add(right,search);
     g_signal_connect(search,"changed",G_CALLBACK(changed),NULL);
+    trash_bar=box(FALSE,8);
+    margin(trash_bar,8);
+    GtkWidget *trash_label=gtk_label_new("Trash");
+    gtk_widget_add_css_class(trash_label,"heading");
+    gtk_widget_set_hexpand(trash_label,TRUE);
+    gtk_label_set_xalign(GTK_LABEL(trash_label),0);
+    add(trash_bar,trash_label);
+    GtkWidget *restore=gtk_button_new_with_label("Restore Selected");
+    g_signal_connect(restore,"clicked",G_CALLBACK(clicked),"restore");
+    add(trash_bar,restore);
+    empty_button=gtk_button_new_with_label("Empty Trash…");
+    gtk_widget_add_css_class(empty_button,"destructive-action");
+    g_signal_connect(empty_button,"clicked",G_CALLBACK(clicked),"empty");
+    add(trash_bar,empty_button);
+    add(right,trash_bar);
     tabs=GTK_NOTEBOOK(gtk_notebook_new());
     gtk_notebook_set_scrollable(tabs,TRUE);
     gtk_notebook_set_show_border(tabs,FALSE);
@@ -866,10 +933,28 @@ static gboolean test_ui(gpointer data) {
     Tab *t=active();
     if(gtk_directory_list_is_loading(t->dir)) return G_SOURCE_CONTINUE;
     g_assert_null(gtk_directory_list_get_error(t->dir));
+    int width=gtk_widget_get_width(side);
+    g_print("sidebar width %d, window %d, tab label %d\n",width,
+        gtk_widget_get_width(GTK_WIDGET(window)),gtk_widget_get_width(t->title));
+    g_assert_cmpint(width,>=,175);
+    g_assert_cmpint(width,<=,230);
+    g_assert_cmpint(gtk_widget_get_width(t->title),>=,90);
+    g_assert_false(gtk_widget_get_visible(trash_bar));
     command("list"); command("grid"); command("hidden"); command("date");
     command("search"); command("escape"); command("newtab");
     g_assert_cmpint(gtk_notebook_get_n_pages(tabs),==,2);
-    command("up"); command("back"); command("close");
+    command("up"); command("back");
+    g_autoptr(GFile) trash=g_file_new_for_uri("trash:///");
+    navigate(active(),trash,TRUE);
+    g_assert_true(gtk_widget_get_visible(trash_bar));
+    command("empty");
+    AdwDialog *dialog=adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window));
+    g_assert_true(ADW_IS_ALERT_DIALOG(dialog));
+    g_assert_cmpstr(adw_alert_dialog_get_default_response(ADW_ALERT_DIALOG(dialog)),==,"cancel");
+    adw_dialog_force_close(dialog);
+    g_assert_cmpint(jobs,==,0);
+    command("close");
+    g_assert_false(gtk_widget_get_visible(trash_bar));
     g_assert_true(active()==t);
     gtk_window_close(window);
     return G_SOURCE_REMOVE;
