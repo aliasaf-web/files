@@ -11,12 +11,22 @@ typedef struct {
     GtkCustomSorter *sort;
     GPtrArray *history;
     guint pos;
-    char *query, *raw_query;
+    char *query, *raw_query,*space;
+    GHashTable *positions;
+    GPtrArray *reselect;
 } Tab;
 
 static GtkWindow *window;
 static GtkNotebook *tabs;
 static GtkWidget *location, *search, *places, *status, *menu, *back, *forward, *side, *trash_bar, *empty_button;
+static GtkWidget *grid_btn,*list_btn,*crumbs,*path_stack;
+static AdwToastOverlay *overlay;
+static GPtrArray *cut_files;
+static void notice(const char *s) {
+    AdwToast *t=adw_toast_new(s);
+    adw_toast_set_timeout(t,3);
+    adw_toast_overlay_add_toast(overlay,t);
+}
 static GVolumeMonitor *monitor;
 static GKeyFile *prefs;
 static char *config;
@@ -98,16 +108,126 @@ static GPtrArray *selected(Tab *t) {
         g_ptr_array_add(a,g_list_model_get_item(G_LIST_MODEL(t->selection),k));
     return a;
 }
+static void dim_one(GtkWidget *w) {
+    GFile *f=g_object_get_data(G_OBJECT(w),"cell-file");
+    if(f) gtk_widget_set_opacity(w,cut_files && g_ptr_array_find_with_equal_func(cut_files,f,(GEqualFunc)g_file_equal,NULL)?.45:1.);
+    else for(GtkWidget *p=gtk_widget_get_first_child(w);p;p=gtk_widget_get_next_sibling(p)) dim_one(p);
+}
+static void dim_cut(void) {dim_one(GTK_WIDGET(tabs));}
 static void summary(Tab *t) {
     if(active()!=t) return;
     const GError *e=gtk_directory_list_get_error(t->dir);
     g_autoptr(GtkBitset) s=gtk_selection_model_get_selection(GTK_SELECTION_MODEL(t->selection));
     guint n=g_list_model_get_n_items(G_LIST_MODEL(t->selection)),k=gtk_bitset_get_size(s);
-    g_autofree char *str=g_strdup_printf("%u %s   ·   %u selected%s",n,n==1?"item":"items",k,jobs?"   ·   Working…":"");
+    gtk_widget_set_sensitive(empty_button,!jobs && g_list_model_get_n_items(G_LIST_MODEL(t->dir))>0);
+    guint64 bytes=0;
+    if(k && k<=1000) {
+        g_autoptr(GPtrArray) a=selected(t);
+        for(guint j=0;j<a->len;j++) if(!folder(a->pdata[j])) bytes+=g_file_info_get_size(a->pdata[j]);
+    }
+    g_autofree char *size=bytes?g_format_size(bytes):NULL;
+    g_autofree char *str=g_strdup_printf("%u %s   ·   %u selected%s%s%s%s",n,n==1?"item":"items",k,
+        bytes?"   ·   ":"",bytes?size:"",t->space?"   ·   ":"",t->space?t->space:"");
     gtk_label_set_text(GTK_LABEL(status),e?e->message:gtk_directory_list_is_loading(t->dir)?"Loading…":str);
+}
+static void go(GtkWidget *w,GFile *f);
+static void crumb_clicked(GtkWidget *w,GFile *f) {
+    g_autoptr(GFile) hold=g_object_ref(f);
+    go(w,hold);
+}
+static void toggle_active(GtkWidget *w,gboolean on) {
+    if(on) gtk_widget_add_css_class(w,"suggested-action");
+    else gtk_widget_remove_css_class(w,"suggested-action");
+}
+static void highlight(Tab *t) {
+    for(GtkWidget *row=gtk_widget_get_first_child(places);row;row=gtk_widget_get_next_sibling(row)) {
+        GtkWidget *b=gtk_widget_get_first_child(row);
+        if(!b)continue;
+        GObject *target=g_object_get_data(G_OBJECT(b),"target");
+        if(G_IS_FILE(target)) toggle_active(b,g_file_equal(current(t),G_FILE(target)));
+    }
+    toggle_active(list_btn,list);toggle_active(grid_btn,!list);
+}
+static void breadcrumb(Tab *t) {
+    GtkWidget *w;
+    while((w=gtk_widget_get_first_child(crumbs)))gtk_box_remove(GTK_BOX(crumbs),w);
+    GFile *f=g_object_ref(current(t));
+    for(int j=0;f && j<3;j++) {
+        g_autofree char *base=g_file_get_basename(f);
+        g_autofree char *label=g_filename_display_name(base?base:"/");
+        GFile *parent=g_file_get_parent(f);
+        GtkWidget *b=gtk_button_new_with_label(!parent&&g_file_has_uri_scheme(f,"trash")?"Trash":label);
+        GtkLabel *l=GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b)));
+        gtk_label_set_max_width_chars(l,14);gtk_label_set_ellipsize(l,PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_add_css_class(b,"flat");
+        g_object_set_data_full(G_OBJECT(b),"file",f,g_object_unref);
+        g_signal_connect(b,"clicked",G_CALLBACK(crumb_clicked),f);
+        if(j)gtk_box_prepend(GTK_BOX(crumbs),gtk_image_new_from_icon_name("go-next-symbolic"));
+        gtk_box_prepend(GTK_BOX(crumbs),b);
+        f=parent;
+    }
+    g_clear_object(&f);
+    GtkWidget *spacer=box(FALSE,0);gtk_widget_set_hexpand(spacer,TRUE);add(crumbs,spacer);
+    add(crumbs,button("document-edit-symbolic","Edit location (Ctrl+L)","location"));
+    gtk_stack_set_visible_child(GTK_STACK(path_stack),crumbs);
+    highlight(t);
+}
+static gboolean align_sidebar(GtkWidget *w,GdkFrameClock *clock,gpointer data) {
+    graphene_point_t p;
+    if(gtk_widget_compute_point(path_stack,w,&GRAPHENE_POINT_INIT(0,0),&p) && p.x>=170 && p.x<=310) {
+        int width=(int)(p.x+.5)-1;
+        if(width>0) gtk_widget_set_size_request(side,width,-1);
+    }
+    return G_SOURCE_REMOVE;
+}
+static void aligned(GObject *o,GParamSpec *p,gpointer data) {
+    gtk_widget_add_tick_callback(GTK_WIDGET(window),align_sidebar,NULL,NULL);
+}
+static void space_ready(GObject *o,GAsyncResult *r,gpointer data) {
+    g_autoptr(GFileInfo) i=g_file_query_filesystem_info_finish(G_FILE(o),r,NULL);
+    if(!window || !i || !g_file_info_has_attribute(i,"filesystem::free")) return;
+    for(int j=0;j<gtk_notebook_get_n_pages(tabs);j++) {
+        Tab *t=g_object_get_data(G_OBJECT(gtk_notebook_get_nth_page(tabs,j)),"tab");
+        if(t && current(t) && g_file_equal(current(t),G_FILE(o))) {
+            g_autofree char *s=g_format_size(g_file_info_get_attribute_uint64(i,"filesystem::free"));
+            g_free(t->space);t->space=g_strconcat(s," free",NULL);summary(t);
+        }
+    }
+}
+static void space(GFile *f) {
+    if(g_file_is_native(f))g_file_query_filesystem_info_async(f,"filesystem::free",G_PRIORITY_LOW,NULL,space_ready,NULL);
+}
+static void remember_position(Tab *t) {
+    if(!current(t))return;
+    double *v=g_new(double,1);
+    *v=gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(t->page)));
+    g_hash_table_replace(t->positions,g_file_get_uri(current(t)),v);
+}
+static gboolean restore_position(gpointer page) {
+    Tab *t=g_object_get_data(G_OBJECT(page),"tab");
+    if(!window || !t || !gtk_widget_get_parent(t->page) || !current(t)) return G_SOURCE_REMOVE;
+    g_autofree char *uri=g_file_get_uri(current(t));
+    double *p=g_hash_table_lookup(t->positions,uri);
+    if(p)gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(page)),*p);
+    if(t->reselect) {
+        guint n=g_list_model_get_n_items(G_LIST_MODEL(t->selection));
+        for(guint j=0;j<n;j++) {
+            g_autoptr(GFileInfo) i=g_list_model_get_item(G_LIST_MODEL(t->selection),j);
+            if(g_ptr_array_find_with_equal_func(t->reselect,file_of(i),(GEqualFunc)g_file_equal,NULL))
+                gtk_selection_model_select_item(GTK_SELECTION_MODEL(t->selection),j,FALSE);
+        }
+        g_clear_pointer(&t->reselect,g_ptr_array_unref);
+    }
+    return G_SOURCE_REMOVE;
+}
+static void loaded(Tab *t) {
+    summary(t);
+    if(!gtk_directory_list_is_loading(t->dir) && current(t))
+        g_timeout_add_full(G_PRIORITY_DEFAULT,70,restore_position,g_object_ref(t->page),g_object_unref);
 }
 static void sync_bar(Tab *t) {
     syncing=TRUE;
+    breadcrumb(t);
     g_autofree char *path=g_file_get_parse_name(current(t));
     gtk_editable_set_text(GTK_EDITABLE(location),path);
     gtk_editable_set_text(GTK_EDITABLE(search),t->raw_query?t->raw_query:"");
@@ -119,6 +239,9 @@ static void sync_bar(Tab *t) {
     summary(t);
 }
 static void navigate(Tab *t,GFile *f,gboolean record) {
+    remember_position(t);
+    g_clear_pointer(&t->reselect,g_ptr_array_unref);
+    g_clear_pointer(&t->space,g_free);space(f);
     if(record) {
         if(t->history->len) g_ptr_array_set_size(t->history,t->pos+1);
         g_ptr_array_add(t->history,g_object_ref(f));
@@ -139,6 +262,13 @@ static void navigate(Tab *t,GFile *f,gboolean record) {
 static void refresh(void) {
     Tab *t=active();
     g_autoptr(GFile) f=g_object_ref(current(t));
+    remember_position(t);
+    if(!t->reselect) {
+        g_autoptr(GPtrArray) a=selected(t);
+        t->reselect=g_ptr_array_new_with_free_func(g_object_unref);
+        for(guint j=0;j<a->len;j++)g_ptr_array_add(t->reselect,g_object_ref(file_of(a->pdata[j])));
+    }
+    space(f);
     gtk_directory_list_set_file(t->dir,NULL);
     gtk_directory_list_set_file(t->dir,f);
     summary(t);
@@ -182,6 +312,47 @@ static void popup(GtkGestureClick *g,int count,double x,double y,gpointer data) 
         guint k=gtk_list_item_get_position(it);
         if(!gtk_selection_model_is_selected(m,k)) gtk_selection_model_select_item(m,k,TRUE);
     }
+    GFileInfo *info=it?gtk_list_item_get_item(it):NULL;
+    g_autoptr(GMenu) options=g_menu_new();
+    gboolean trash=g_file_has_uri_scheme(current(active()),"trash");
+    g_autoptr(GPtrArray) a=selected(active());
+    if(!it) {
+        gtk_selection_model_unselect_all(GTK_SELECTION_MODEL(active()->selection));
+        if(!trash) {
+            g_menu_append(options,"New Folder","win.folder");
+            g_menu_append(options,"New File","win.file");
+            g_menu_append(options,"Paste","win.paste");
+            g_menu_append(options,"Open in Terminal","win.terminal");
+            g_menu_append(options,"Properties","win.here");
+        } else if(gtk_widget_is_sensitive(empty_button)) g_menu_append(options,"Empty Trash…","win.empty");
+        g_menu_append(options,"Select All","win.all");
+        g_menu_append(options,"Refresh","win.reload");
+    } else if(trash) {
+        g_menu_append(options,"Restore","win.restore");
+        g_menu_append(options,"Delete Permanently…","win.delete");
+        if(a->len==1)g_menu_append(options,"Properties","win.properties");
+    } else {
+        if(a->len==1) {
+            g_menu_append(options,"Open","win.open");
+            if(folder(info)) {
+                g_menu_append(options,"Open in New Tab","win.opentab");
+                g_menu_append(options,"Paste Into Folder","win.into");
+                g_menu_append(options,"Open in Terminal","win.termhere");
+            } else g_menu_append(options,"Open With…","win.with");
+        }
+        g_menu_append(options,"Cut","win.cut");g_menu_append(options,"Copy","win.copy");
+        if(a->len==1)g_menu_append(options,"Rename…","win.rename");
+        g_menu_append(options,"Move to Trash","win.trash");
+        g_menu_append(options,"Compress to ZIP…","win.zip");
+        if(a->len==1) {
+            g_autofree char *s=g_ascii_strdown(g_file_info_get_name(info),-1);
+            if(!folder(info) && (g_str_has_suffix(s,".zip")||g_str_has_suffix(s,".tar")||
+                g_str_has_suffix(s,".tar.gz")||g_str_has_suffix(s,".tar.xz")||g_str_has_suffix(s,".7z")))
+                g_menu_append(options,"Extract Here","win.extract");
+            g_menu_append(options,"Properties","win.properties");
+        }
+    }
+    gtk_popover_menu_set_menu_model(GTK_POPOVER_MENU(menu),G_MENU_MODEL(options));
     GtkWidget *w=gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(g));
     graphene_point_t pt;
     if(gtk_widget_compute_point(w,gtk_widget_get_parent(menu),&GRAPHENE_POINT_INIT(x,y),&pt)) {
@@ -218,6 +389,13 @@ static void destination(GtkWidget *w,GtkListItem *it) {
     g_signal_connect(d,"drop",G_CALLBACK(drop),it);
     gtk_widget_add_controller(w,GTK_EVENT_CONTROLLER(d));
 }
+static void mark_drag(GtkDragSource *s,GdkDrag *d,gpointer data) {
+    g_object_set_data(G_OBJECT(d),"local",GINT_TO_POINTER(1));
+}
+static void middle(GtkGestureClick *g,int n,double x,double y,GtkListItem *it) {
+    GFileInfo *i=gtk_list_item_get_item(it);
+    if(i && folder(i)) new_tab(file_of(i));
+}
 static void setup(GtkSignalListItemFactory *factory,GtkListItem *it,gpointer mode) {
     gboolean row=GPOINTER_TO_INT(mode);
     GtkWidget *b=box(!row,8),*img=gtk_image_new(),*label=gtk_label_new(NULL);
@@ -240,9 +418,14 @@ static void setup(GtkSignalListItemFactory *factory,GtkListItem *it,gpointer mod
         gtk_label_set_lines(GTK_LABEL(label),2);
     }
     gtk_list_item_set_child(it,b);
+    GtkGesture *middle_click=gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(middle_click),2);
+    g_signal_connect(middle_click,"pressed",G_CALLBACK(middle),it);
+    gtk_widget_add_controller(b,GTK_EVENT_CONTROLLER(middle_click));
     context(b,it);
     destination(b,it);
     GtkDragSource *s=gtk_drag_source_new();
+    g_signal_connect(s,"drag-begin",G_CALLBACK(mark_drag),NULL);
     gtk_drag_source_set_actions(s,GDK_ACTION_COPY);
     g_signal_connect(s,"prepare",G_CALLBACK(drag),it);
     gtk_widget_add_controller(b,GTK_EVENT_CONTROLLER(s));
@@ -256,6 +439,8 @@ static void bind_cell(GtkSignalListItemFactory *factory,GtkListItem *it,gpointer
     gtk_image_set_from_gicon(GTK_IMAGE(img),g_file_info_get_icon(i));
     g_object_set_data(G_OBJECT(img),"stream",NULL);
     GFile *f=file_of(i);
+    g_object_set_data_full(G_OBJECT(b),"cell-file",g_object_ref(f),g_object_unref);
+    dim_one(b);
     g_object_set_data(G_OBJECT(img),"source",f);
     const char *type=g_file_info_get_content_type(i);
     if(type && g_str_has_prefix(type,"image/") && g_file_is_native(f) &&
@@ -289,15 +474,21 @@ static void free_tab(gpointer p) {
     g_object_unref(t->selection);
     g_ptr_array_unref(t->history);
     g_free(t->query);
-    g_free(t->raw_query);
+    g_free(t->raw_query);g_free(t->space);
+    g_hash_table_unref(t->positions);
+    g_clear_pointer(&t->reselect,g_ptr_array_unref);
     g_free(t);
 }
 static void close_tab(GtkWidget *w,Tab *t) {
     if(gtk_notebook_get_n_pages(tabs)==1) gtk_window_close(window);
-    else gtk_notebook_remove_page(tabs,gtk_notebook_page_num(tabs,t->page));
+    else {
+        gtk_notebook_remove_page(tabs,gtk_notebook_page_num(tabs,t->page));
+        gtk_notebook_set_show_tabs(tabs,gtk_notebook_get_n_pages(tabs)>1);
+    }
 }
 static void new_tab(GFile *f) {
     Tab *t=g_new0(Tab,1);
+    t->positions=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
     t->history=g_ptr_array_new_with_free_func(g_object_unref);
     t->dir=gtk_directory_list_new("standard::*,time::modified,trash::orig-path,unix::mode",NULL);
     t->filter=gtk_custom_filter_new(matches,t,NULL);
@@ -318,8 +509,9 @@ static void new_tab(GFile *f) {
     navigate(t,f,TRUE);
     g_signal_connect_swapped(t->selection,"items-changed",G_CALLBACK(summary),t);
     g_signal_connect_swapped(t->selection,"selection-changed",G_CALLBACK(summary),t);
-    g_signal_connect_swapped(t->dir,"notify::loading",G_CALLBACK(summary),t);
+    g_signal_connect_swapped(t->dir,"notify::loading",G_CALLBACK(loaded),t);
     int page=gtk_notebook_append_page(tabs,t->page,label);
+    gtk_notebook_set_show_tabs(tabs,gtk_notebook_get_n_pages(tabs)>1);
     gtk_notebook_set_current_page(tabs,page);
     gtk_notebook_set_tab_reorderable(tabs,t->page,TRUE);
     sync_bar(t);
@@ -330,7 +522,9 @@ static void switched(GtkNotebook *book,GtkWidget *page,guint pos,gpointer data) 
 static void entered(GtkEntry *entry,gpointer data) {
     const char *s=gtk_editable_get_text(GTK_EDITABLE(entry));
     g_autoptr(GFile) f=g_file_parse_name(s);
+    if(!g_file_query_exists(f,NULL)) {error_msg("Location does not exist or is unavailable.");return;}
     open_file(f);
+    gtk_widget_grab_focus(active()->view);
 }
 static void changed(GtkEditable *entry,gpointer data) {
     if(syncing || !active()) return;
@@ -342,99 +536,7 @@ static void changed(GtkEditable *entry,gpointer data) {
     gtk_filter_changed(GTK_FILTER(t->filter),GTK_FILTER_CHANGE_DIFFERENT);
 }
 
-/* Each batch holds its own source and destination references across tab changes. */
-typedef struct { GPtrArray *files; GFile *dest; const char *op; } Batch;
-static void batch_free(gpointer p) {
-    Batch *b=p;
-    g_ptr_array_unref(b->files);
-    g_object_unref(b->dest);
-    g_free(b);
-}
-static gboolean copy_tree(GFile *src,GFile *dst,GError **err) {
-    if(g_file_query_file_type(src,G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL)!=G_FILE_TYPE_DIRECTORY)
-        return g_file_copy(src,dst,G_FILE_COPY_NOFOLLOW_SYMLINKS,NULL,NULL,NULL,err);
-    if(!g_file_make_directory(dst,NULL,err)) return FALSE;
-    g_autoptr(GFileEnumerator) en=g_file_enumerate_children(src,"standard::name",G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,err);
-    if(!en) return FALSE;
-    for(;;) {
-        g_autoptr(GFileInfo) i=g_file_enumerator_next_file(en,NULL,err);
-        if(!i) return !*err;
-        g_autoptr(GFile) child=g_file_enumerator_get_child(en,i);
-        g_autoptr(GFile) out=g_file_get_child(dst,g_file_info_get_name(i));
-        if(!copy_tree(child,out,err)) return FALSE;
-    }
-}
-static gboolean transfer(GFile *src,GFile *dest,gboolean move,GError **err) {
-    g_autofree char *name=g_file_get_basename(src);
-    if(!name || !strcmp(name,"/")) {
-        g_set_error_literal(err,G_IO_ERROR,G_IO_ERROR_FAILED,"Select a file or subfolder.");
-        return FALSE;
-    }
-    g_autoptr(GFile) dst=g_file_get_child(dest,name);
-    if(g_file_equal(src,dst) || g_file_has_prefix(dest,src)) goto invalid;
-    if(g_file_is_native(src) && g_file_is_native(dest) && !g_file_query_exists(dst,NULL)) {
-        g_autofree char *a=realpath(g_file_peek_path(src),NULL),*b=realpath(g_file_peek_path(dest),NULL);
-        if(a && b) {
-            g_autoptr(GFile) from=g_file_new_for_path(a),to=g_file_new_for_path(b);
-            if(g_file_equal(from,to)||g_file_has_prefix(to,from)) goto invalid;
-        }
-    }
-    if(move) return g_file_move(src,dst,G_FILE_COPY_NOFOLLOW_SYMLINKS,NULL,NULL,NULL,err);
-    return copy_tree(src,dst,err);
-invalid:
-    g_set_error_literal(err,G_IO_ERROR,G_IO_ERROR_FAILED,"Choose a different destination outside the source folder.");
-    return FALSE;
-}
-static void work(GTask *task,gpointer source,gpointer data,GCancellable *cancel) {
-    Batch *b=data;
-    GError *e=NULL;
-    if(!strcmp(b->op,"empty")) {
-        // Collect top-level Trash entries first. GVfs handles trashed trees.
-        // Neither the active tab nor any user-supplied path is a deletion target.
-        g_autoptr(GFile) root=g_file_new_for_uri("trash:///");
-        g_autoptr(GFileEnumerator) en=g_file_enumerate_children(root,"standard::name",
-            G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,NULL,&e);
-        while(en) {
-            g_autoptr(GFileInfo) i=g_file_enumerator_next_file(en,NULL,&e);
-            if(!i) break;
-            g_ptr_array_add(b->files,g_file_enumerator_get_child(en,i));
-        }
-        if(e) {g_task_return_error(task,e);return;}
-    }
-    for(guint j=0;j<b->files->len;j++) {
-        GFile *f=b->files->pdata[j];
-        if(!strcmp(b->op,"empty")) g_file_delete(f,NULL,&e);
-        else if(!strcmp(b->op,"trash")) g_file_trash(f,NULL,&e);
-        else if(!strcmp(b->op,"restore")) {
-            g_autoptr(GFileInfo) i=g_file_query_info(f,"trash::orig-path",0,NULL,&e);
-            const char *path=i?g_file_info_get_attribute_byte_string(i,"trash::orig-path"):NULL;
-            if(path) {
-                g_autoptr(GFile) out=g_file_new_for_path(path);
-                g_file_move(f,out,G_FILE_COPY_NOFOLLOW_SYMLINKS,NULL,NULL,NULL,&e);
-            } else if(!e) g_set_error_literal(&e,G_IO_ERROR,G_IO_ERROR_FAILED,"Select an item at the top level of Trash.");
-        } else transfer(f,b->dest,!strcmp(b->op,"move"),&e);
-        if(e) { g_task_return_error(task,e); return; }
-    }
-    g_task_return_boolean(task,TRUE);
-}
-static void busy(int delta) {
-    jobs+=delta;
-    gtk_widget_set_sensitive(empty_button,jobs==0);
-    summary(active());
-}
-static void done(GObject *o,GAsyncResult *res,gpointer data) {
-    GError *e=NULL;
-    g_task_propagate_boolean(G_TASK(res),&e);
-    busy(-1); refresh(); report(e);
-}
-static void run_batch(const char *op,GPtrArray *files,GFile *dest) {
-    Batch *b=g_new0(Batch,1);
-    b->op=op; b->files=g_ptr_array_ref(files); b->dest=g_object_ref(dest);
-    g_autoptr(GTask) task=g_task_new(NULL,NULL,done,NULL);
-    g_task_set_task_data(task,b,batch_free);
-    busy(1);
-    g_task_run_in_thread(task,work);
-}
+#include "operations.inc"
 static void confirm_empty(AdwAlertDialog *dialog,const char *response,gpointer data) {
     if(strcmp(response,"empty") || jobs) return;
     g_autoptr(GPtrArray) entries=g_ptr_array_new_with_free_func(g_object_unref);
@@ -460,20 +562,39 @@ static void receive(const GValue *v,GFile *dest,gboolean cut) {
 }
 static gboolean drop(GtkDropTarget *target,const GValue *value,double x,double y,gpointer data) {
     GFileInfo *i=data?gtk_list_item_get_item(data):NULL;
-    receive(value,i&&folder(i)?file_of(i):current(active()),FALSE);
+    GtkWidget *w=gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(target));
+    GFile *dest=g_object_get_data(G_OBJECT(w),"drop-to");
+    if(!dest) dest=i&&folder(i)?file_of(i):current(active());
+    GdkModifierType mods=gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(target));
+    GdkDrop *d=gtk_drop_target_get_current_drop(target);
+    gboolean internal=d && gdk_drop_get_drag(d) && g_object_get_data(G_OBJECT(gdk_drop_get_drag(d)),"local");
+    gboolean move=internal && (mods&GDK_SHIFT_MASK);
+    if(internal && !(mods&GDK_CONTROL_MASK) && g_file_is_native(dest)) {
+        GSList *l=gdk_file_list_get_files(g_value_get_boxed(value));
+        struct stat a,b;
+        if(l && g_file_is_native(l->data) && !lstat(g_file_peek_path(l->data),&a) &&
+           !stat(g_file_peek_path(dest),&b) && a.st_dev==b.st_dev) move=TRUE;
+    }
+    receive(value,dest,move);
     return TRUE;
 }
-static GdkContentProvider *cut_provider;
 static void paste(GObject *o,GAsyncResult *res,gpointer data) {
     g_autoptr(GFile) dest=data;
     GError *e=NULL;
-    GdkClipboard *cb=GDK_CLIPBOARD(o);
-    const GValue *v=gdk_clipboard_read_value_finish(cb,res,&e);
-    gboolean cut=cut_provider && cut_provider==gdk_clipboard_get_content(cb);
-    if(v) receive(v,dest,cut);
-    if(cut) { gdk_clipboard_set_content(cb,NULL); g_clear_object(&cut_provider); }
+    const GValue *v=gdk_clipboard_read_value_finish(GDK_CLIPBOARD(o),res,&e);
     busy(-1);
-    report(e);
+    if(v) receive(v,dest,FALSE);
+    if(!g_error_matches(e,G_IO_ERROR,G_IO_ERROR_CANCELLED)) report(e);
+    else g_clear_error(&e);
+}
+static void paste_to(GFile *dir) {
+    if(jobs) {notice("An operation is in progress.");return;}
+    GdkClipboard *cb=gtk_widget_get_clipboard(GTK_WIDGET(window));
+    if(cut_provider && cut_provider==gdk_clipboard_get_content(cb)) run_batch("move",cut_files,dir);
+    else {
+        busy(1);
+        gdk_clipboard_read_value_async(cb,GDK_TYPE_FILE_LIST,0,cancel_job,paste,g_object_ref(dir));
+    }
 }
 static void completed(GObject *o,GAsyncResult *res,gpointer data) {
     GError *e=NULL;
@@ -621,6 +742,11 @@ static void place(const char *icon,const char *label,GFile *f,GMount *mount,GVol
     gtk_widget_add_css_class(b,"flat");
     add(content,gtk_image_new_from_icon_name(icon)); add(content,text);
     gtk_button_set_child(GTK_BUTTON(b),content);
+    gtk_widget_set_tooltip_text(b,label);
+    if(f && !g_file_has_uri_scheme(f,"trash")) {
+        g_object_set_data(G_OBJECT(b),"drop-to",f);
+        destination(b,NULL);
+    }
     GObject *target=volume?G_OBJECT(volume):G_OBJECT(f);
     g_object_set_data_full(G_OBJECT(b),"target",g_object_ref(target),g_object_unref);
     g_signal_connect(b,"clicked",volume?G_CALLBACK(mount_drive):G_CALLBACK(go),target);
@@ -689,7 +815,12 @@ static void command(const char *name) {
     Tab *t=active();
     GFile *dir=current(t);
     GdkClipboard *cb=gtk_widget_get_clipboard(t->view);
-    if(IS("empty")) ask_empty();
+    if(IS("cancel")) {if(cancel_job)g_cancellable_cancel(cancel_job);}
+    else if(IS("undo")) {
+        if(undo_files) run_batch("undo",undo_files,dir);
+        else notice("No recent Trash operation to undo.");
+    }
+    else if(IS("empty")) ask_empty();
     else if(IS("back")) { if(t->pos) navigate(t,t->history->pdata[--t->pos],FALSE); }
     else if(IS("forward")) { if(t->pos+1<t->history->len) navigate(t,t->history->pdata[++t->pos],FALSE); }
     else if(IS("up")) {
@@ -700,6 +831,7 @@ static void command(const char *name) {
     else if(IS("reload")) refresh();
     else if(IS("bookmark")) bookmark(dir);
     else if(IS("location")) {
+        gtk_stack_set_visible_child(GTK_STACK(path_stack),location);
         gtk_widget_grab_focus(location);
         gtk_editable_select_region(GTK_EDITABLE(location),0,-1);
     } else if(IS("search")) {
@@ -707,6 +839,7 @@ static void command(const char *name) {
         gtk_widget_set_visible(search,TRUE);
         gtk_widget_grab_focus(search);
     } else if(IS("escape")) {
+        if(cut_provider) clear_cut();
         gtk_editable_set_text(GTK_EDITABLE(search),"");
         g_clear_pointer(&t->query,g_free);
         sync_bar(t); gtk_widget_grab_focus(t->view);
@@ -721,17 +854,23 @@ static void command(const char *name) {
             else if(IS("hidden")) gtk_filter_changed(GTK_FILTER(p->filter),GTK_FILTER_CHANGE_DIFFERENT);
             else gtk_sorter_changed(GTK_SORTER(p->sort),GTK_SORTER_CHANGE_DIFFERENT);
         }
+        sync_bar(t);
         save();
     } else if(IS("system")||IS("light")||IS("dark")) {
         int scheme=IS("system")?ADW_COLOR_SCHEME_DEFAULT:IS("dark")?ADW_COLOR_SCHEME_FORCE_DARK:ADW_COLOR_SCHEME_FORCE_LIGHT;
         adw_style_manager_set_color_scheme(adw_style_manager_get_default(),scheme);
         g_key_file_set_integer(prefs,"View","scheme",scheme); save();
     } else if(IS("folder")||IS("file")) prompt(name,dir);
-    else if(IS("paste")) {
-        busy(1);
-        gdk_clipboard_read_value_async(cb,GDK_TYPE_FILE_LIST,0,NULL,paste,g_object_ref(dir));
+    else if(IS("paste")) paste_to(dir);
+    else if(IS("here")) {
+        GError *e=NULL;
+        g_autoptr(GFileInfo) i=g_file_query_info(dir,"standard::*,unix::mode,owner::user",0,NULL,&e);
+        if(i){g_file_info_set_attribute_object(i,"standard::file",G_OBJECT(dir));properties(i);}
+        report(e);
     }
-    else if(IS("terminal")) {
+    else if(IS("terminal") || IS("termhere")) {
+        g_autoptr(GPtrArray) choices=selected(t);
+        if(IS("termhere") && choices->len==1)dir=file_of(choices->pdata[0]);
         GError *e=NULL;
         char *argv[]={"x-terminal-emulator",NULL};
         if(!g_file_is_native(dir)) {error_msg("Choose a local folder.");return;}
@@ -745,17 +884,27 @@ static void command(const char *name) {
         GFile *f=file_of(i);
         if(IS("copy")||IS("cut")) {
             g_autoptr(GdkContentProvider) p=provider(a);
-            g_clear_object(&cut_provider);
-            if(IS("cut")) cut_provider=g_object_ref(p);
-            gdk_clipboard_set_content(cb,p);
-        } else if(IS("trash")||IS("restore")) {
+            clear_cut();
+            if(gdk_clipboard_set_content(cb,p)) {
+                if(IS("cut")) {
+                    g_autoptr(GPtrArray) files=file_array();
+                    for(guint j=0;j<a->len;j++)g_ptr_array_add(files,g_object_ref(file_of(a->pdata[j])));
+                    remember_cut(p,files);
+                }
+                g_autofree char *s=g_strdup_printf("%u selected for %s",a->len,IS("cut")?"moving":"copying");
+                notice(s);
+            }
+        } else if(IS("trash")||IS("restore")||IS("delete")) {
             g_autoptr(GPtrArray) files=g_ptr_array_new_with_free_func(g_object_unref);
             for(guint j=0;j<a->len;j++) g_ptr_array_add(files,g_object_ref(file_of(a->pdata[j])));
-            run_batch(IS("trash")?"trash":"restore",files,dir);
+            if(IS("delete") || (IS("trash") && g_file_has_uri_scheme(dir,"trash"))) ask_delete(files);
+            else run_batch(IS("trash")?"trash":"restore",files,dir);
         } else if(IS("zip")) archive_files(a,dir,FALSE);
         else if(a->len!=1) error_msg("Select just one item.");
         else if(IS("extract")) archive_files(a,dir,TRUE);
         else if(IS("open")) open_file(f);
+        else if(IS("opentab")) new_tab(f);
+        else if(IS("into")) paste_to(f);
         else if(IS("rename")) prompt(name,f);
         else if(IS("properties")) properties(i);
         else if(IS("with")) {
@@ -783,6 +932,7 @@ static GMenu *actions(const char *const *pairs) {
 }
 #define ITEMS(...) actions((const char*[]){__VA_ARGS__,NULL})
 static GtkWidget *menus(GtkWidget *parent) {
+    g_autoptr(GMenu) registered=ITEMS("Tab","opentab","Paste","into","Delete","delete","All","all","Empty","empty","Properties","here","Terminal","termhere");
     g_autoptr(GMenu) main=ITEMS("New Tab","newtab","New Folder","folder","New File","file","Add / Remove Bookmark","bookmark","Open in Terminal","terminal");
     g_autoptr(GMenu) sort=ITEMS("Name","name","Largest First","size","Newest First","date");
     g_autoptr(GMenu) theme=ITEMS("System","system","Light","light","Dark","dark");
@@ -812,6 +962,7 @@ static gboolean key(GtkEventControllerKey *ctl,guint k,guint code,GdkModifierTyp
     k=gdk_keyval_to_lower(k);
     if(state&GDK_CONTROL_MASK) {
         switch(k) {
+            case GDK_KEY_z:if(!editing)cmd="undo";break;
             case GDK_KEY_t:cmd="newtab";break;
             case GDK_KEY_w:cmd="close";break;
             case GDK_KEY_l:cmd="location";break;
@@ -833,7 +984,7 @@ static gboolean key(GtkEventControllerKey *ctl,guint k,guint code,GdkModifierTyp
         if(k==GDK_KEY_Return)cmd="properties";
     } else if(k==GDK_KEY_Escape)cmd="escape";
     else if(k==GDK_KEY_F5)cmd="reload";
-    else if(browsing && k==GDK_KEY_Delete)cmd="trash";
+    else if(browsing && k==GDK_KEY_Delete)cmd=(state&GDK_SHIFT_MASK)?"delete":"trash";
     else if(browsing && k==GDK_KEY_F2)cmd="rename";
     if(cmd) command(cmd);
     return cmd!=NULL;
@@ -851,7 +1002,9 @@ static void activate(GApplication *app,gpointer data) {
     gtk_window_set_title(window,"Files");
     gtk_window_set_default_size(window,1020,680);
     GtkWidget *layout=box(TRUE,0),*bar=adw_header_bar_new(),*body=box(FALSE,0),*right=box(TRUE,0);
-    adw_application_window_set_content(ADW_APPLICATION_WINDOW(window),layout);
+    overlay=ADW_TOAST_OVERLAY(adw_toast_overlay_new());
+    adw_toast_overlay_set_child(overlay,layout);
+    adw_application_window_set_content(ADW_APPLICATION_WINDOW(window),GTK_WIDGET(overlay));
     add(layout,bar);
     back=button("go-previous-symbolic","Back","back");
     forward=button("go-next-symbolic","Forward","forward");
@@ -863,17 +1016,24 @@ static void activate(GApplication *app,gpointer data) {
     gtk_widget_set_hexpand(location,TRUE);
     gtk_editable_set_width_chars(GTK_EDITABLE(location),26);
     g_signal_connect(location,"activate",G_CALLBACK(entered),NULL);
-    adw_header_bar_set_title_widget(ADW_HEADER_BAR(bar),location);
+    path_stack=gtk_stack_new();crumbs=box(FALSE,1);
+    gtk_widget_set_hexpand(path_stack,TRUE);
+    gtk_widget_add_css_class(crumbs,"card");
+    add(crumbs,button("document-edit-symbolic","Edit location (Ctrl+L)","location"));
+    gtk_stack_add_child(GTK_STACK(path_stack),location);gtk_stack_add_child(GTK_STACK(path_stack),crumbs);
+    adw_header_bar_set_title_widget(ADW_HEADER_BAR(bar),path_stack);
     adw_header_bar_pack_end(ADW_HEADER_BAR(bar),menus(right));
-    adw_header_bar_pack_end(ADW_HEADER_BAR(bar),button("view-list-symbolic","List","list"));
-    adw_header_bar_pack_end(ADW_HEADER_BAR(bar),button("view-grid-symbolic","Grid","grid"));
+    adw_header_bar_pack_end(ADW_HEADER_BAR(bar),list_btn=button("view-list-symbolic","List","list"));
+    adw_header_bar_pack_end(ADW_HEADER_BAR(bar),grid_btn=button("view-grid-symbolic","Grid","grid"));
     adw_header_bar_pack_end(ADW_HEADER_BAR(bar),button("system-search-symbolic","Search this folder","search"));
     add(layout,body); gtk_widget_set_vexpand(body,TRUE);
     side=gtk_scrolled_window_new();
     // Children expand within their row, never into the file pane.
     gtk_widget_set_hexpand(side,FALSE);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(side),GTK_POLICY_NEVER,GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_size_request(side,196,-1);
+    gtk_widget_set_size_request(side,206,-1);
+    g_signal_connect(window,"notify::maximized",G_CALLBACK(aligned),NULL);
+    g_signal_connect(window,"notify::default-width",G_CALLBACK(aligned),NULL);
     gtk_widget_add_css_class(side,"sidebar");
     places=box(TRUE,5); margin(places,10);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(side),places);
@@ -903,11 +1063,21 @@ static void activate(GApplication *app,gpointer data) {
     gtk_notebook_set_action_widget(tabs,button("tab-new-symbolic","New tab","newtab"),GTK_PACK_END);
     gtk_widget_set_vexpand(GTK_WIDGET(tabs),TRUE);
     add(right,GTK_WIDGET(tabs));
-    status=gtk_label_new(NULL);
+    progress_row=box(FALSE,8);margin(progress_row,6);
+    progress=gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(progress),TRUE);
+    gtk_widget_set_hexpand(progress,TRUE);
+    add(progress_row,progress);add(progress_row,button("process-stop-symbolic","Cancel operation","cancel"));
+    gtk_widget_set_visible(progress_row,FALSE);add(right,progress_row);
+    GtkWidget *footer=box(FALSE,6);add(right,footer);
+    status=gtk_label_new(NULL);gtk_widget_set_hexpand(status,TRUE);
     gtk_label_set_ellipsize(GTK_LABEL(status),PANGO_ELLIPSIZE_END);
     gtk_widget_add_css_class(status,"dim-label");
     gtk_widget_add_css_class(status,"caption");
-    margin(status,6); add(right,status);
+    margin(status,6); add(footer,status);
+    undo_button=gtk_button_new_with_label("Undo Trash");
+    g_signal_connect(undo_button,"clicked",G_CALLBACK(clicked),"undo");
+    gtk_widget_set_visible(undo_button,FALSE);add(footer,undo_button);
     g_signal_connect_after(tabs,"switch-page",G_CALLBACK(switched),NULL);
     GtkEventController *keys=gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(keys,GTK_PHASE_CAPTURE);
@@ -920,6 +1090,7 @@ static void activate(GApplication *app,gpointer data) {
     g_autoptr(GFile) home=g_file_new_for_path(g_get_home_dir());
     new_tab(home);
     gtk_window_present(window);
+    aligned(NULL,NULL,NULL);
     gtk_widget_grab_focus(active()->view);
 }
 static void opened(GApplication *app,GFile **files,int n,const char *hint,gpointer data) {
@@ -938,7 +1109,12 @@ static gboolean test_ui(gpointer data) {
         gtk_widget_get_width(GTK_WIDGET(window)),gtk_widget_get_width(t->title));
     g_assert_cmpint(width,>=,175);
     g_assert_cmpint(width,<=,230);
-    g_assert_cmpint(gtk_widget_get_width(t->title),>=,90);
+    g_assert_false(gtk_notebook_get_show_tabs(tabs));
+    graphene_point_t a,b;
+    g_assert_true(gtk_widget_compute_point(path_stack,GTK_WIDGET(window),&GRAPHENE_POINT_INIT(0,0),&a));
+    g_assert_true(gtk_widget_compute_point(side,GTK_WIDGET(window),&GRAPHENE_POINT_INIT(0,0),&b));
+    g_print("Address %.1f, divider %.1f\\n",a.x,b.x+width);
+    g_assert_cmpfloat(ABS(a.x-b.x-width),<=,4.0);
     g_assert_false(gtk_widget_get_visible(trash_bar));
     command("list"); command("grid"); command("hidden"); command("date");
     command("search"); command("escape"); command("newtab");
@@ -965,12 +1141,27 @@ static void test_copy(void) {
     g_assert_true(g_file_set_contents(g_file_peek_path(src),"hello",-1,NULL));
     g_assert_true(g_file_make_directory(dir,NULL,NULL));
     GError *e=NULL;
-    g_assert_true(transfer(src,dir,FALSE,&e));
-    g_assert_false(transfer(src,dir,TRUE,&e));
-    g_assert_error(e,G_IO_ERROR,G_IO_ERROR_EXISTS);
+    cancel_job=g_cancellable_new();
+    Batch batch={.policy=SKIP};
+    g_assert_true(transfer_item(&batch,src,dir,"sample",FALSE,&e));
+    g_assert_false(transfer_item(&batch,src,dir,"sample",TRUE,&e));
+    g_assert_no_error(e);
+    batch.policy=BOTH;
+    g_assert_true(transfer_item(&batch,src,dir,"sample",FALSE,&e));
+    g_autoptr(GFile) other=g_file_get_child(dir,"sample (copy)");
+    g_assert_true(g_file_delete(other,NULL,&e));
+    g_assert_true(transfer_item(&batch,src,root,"sample",FALSE,&e));
+    g_autoptr(GFile) dup=g_file_get_child(root,"sample (copy)");
+    g_assert_true(g_file_delete(dup,NULL,&e));
+    g_assert_false(transfer_item(&batch,dir,dir,"out",FALSE,&e));
+    g_assert_error(e,G_IO_ERROR,G_IO_ERROR_FAILED);
     g_clear_error(&e);
     g_assert_true(g_file_delete(dst,NULL,NULL));
-    g_assert_true(transfer(src,dir,TRUE,&e));
+    g_assert_true(transfer_item(&batch,src,dir,"sample",TRUE,&e));
+    g_cancellable_cancel(cancel_job);
+    g_assert_false(copy_tree(dst,src,cancel_job,&e));
+    g_assert_error(e,G_IO_ERROR,G_IO_ERROR_CANCELLED);
+    g_clear_error(&e);g_clear_object(&cancel_job);
     g_assert_false(g_file_query_exists(src,NULL));
     g_file_delete(dst,NULL,NULL); g_file_delete(dir,NULL,NULL); g_file_delete(root,NULL,NULL);
 }
