@@ -101,6 +101,14 @@ static void byte_progress(goffset n,goffset total,gpointer data) {
 static gboolean remove_tree(GFile *f,GCancellable *c,GError **err) {
     if(g_cancellable_set_error_if_cancelled(c,err)) return FALSE;
     if(kind(f)==G_FILE_TYPE_DIRECTORY && !g_file_has_uri_scheme(f,"trash")) {
+        if(g_file_is_native(f)) {
+            g_autoptr(GFile) parent=g_file_get_parent(f);
+            struct stat self,p;
+            if(!parent || lstat(g_file_peek_path(f),&self) || stat(g_file_peek_path(parent),&p) || self.st_dev!=p.st_dev) {
+                g_set_error_literal(err,G_IO_ERROR,G_IO_ERROR_FAILED,"Cannot remove a mounted or unavailable folder.");
+                return FALSE;
+            }
+        }
         g_autoptr(GFileEnumerator) en=g_file_enumerate_children(f,"standard::name",G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,c,err);
         if(!en) return FALSE;
         for(;;) {
@@ -315,14 +323,11 @@ static void done(GObject *o,GAsyncResult *res,gpointer data) {
     g_task_propagate_boolean(G_TASK(res),&e);
     gboolean cancelled=g_cancellable_is_cancelled(cancel_job);
     busy(-1);
+    space(current(active()));
     if(b->clip && b->clip==cut_provider && b->clip==gdk_clipboard_get_content(gtk_widget_get_clipboard(GTK_WIDGET(window)))) {
         if(!b->retry->len) clear_cut();
         else {
-            g_autofree GFile **files=g_new(GFile*,b->retry->len);
-            for(guint j=0;j<b->retry->len;j++)files[j]=b->retry->pdata[j];
-            GdkFileList *fl=gdk_file_list_new_from_array(files,b->retry->len);
-            g_autoptr(GdkContentProvider) p=gdk_content_provider_new_typed(GDK_TYPE_FILE_LIST,fl);
-            g_boxed_free(GDK_TYPE_FILE_LIST,fl);
+            g_autoptr(GdkContentProvider) p=clipboard_files(b->retry,TRUE);
             gdk_clipboard_set_content(gtk_widget_get_clipboard(GTK_WIDGET(window)),p);
             remember_cut(p,b->retry);
         }

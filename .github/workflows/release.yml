@@ -18,7 +18,13 @@ jobs:
       - run: sh package.sh
       - run: |
           apt-get install -y --no-install-recommends ./out/*.deb
-          dbus-run-session -- xvfb-run -a env GTK_A11Y=none GSK_RENDERER=cairo G_DEBUG=fatal-criticals aliasaf-files --self-test
+          timeout 60s dbus-run-session -- xvfb-run -a env GTK_A11Y=none GSK_RENDERER=cairo G_DEBUG=fatal-criticals aliasaf-files --self-test
+          cc -w tests/integration.c -o /tmp/files-check $(pkg-config --cflags --libs libadwaita-1)
+          export HOME=$(mktemp -d)
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_RUNTIME_DIR="$HOME/run" TMPDIR="$HOME/tmp"
+          mkdir -p "$XDG_DATA_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          timeout 60s dbus-run-session -- /tmp/files-check
       - uses: actions/upload-artifact@v4
         with:
           name: deb
